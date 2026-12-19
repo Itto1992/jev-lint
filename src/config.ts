@@ -578,18 +578,33 @@ const runSnapshot = [
   requireStableHook,
 ].join(" ");
 
-const runApprovedHook = [
-  'if [ -f "$grant" ]; then',
+const beginHookRun = [
   'active="$grant.run.$$";',
   'mkdir "$active" || exit 2;',
   `trap 'rmdir "$active"' 0;`,
   requireStableHook + ";",
+];
+const checkApproval = [
   'approved=$(cat "$grant" && printf .) || exit 2;',
   'if printf %s "${approved%.}" | cmp -s - "$hook"; then',
   requireStableHook + ";",
   'unset JEV_LINT_API_KEY_HOOK;',
   'JEV_LINT_CLOUD_HOOK=1 sh -c "${approved%.}" "$hook" "$@"; exit $?; fi;',
+];
+const runApprovedHook = [
+  'if [ -f "$grant" ]; then',
+  ...beginHookRun,
+  ...checkApproval,
   'rmdir "$active" || exit 2; trap - 0; fi;',
+  requireStableHook,
+].join(" ");
+const runManagedHook = [
+  'active=;',
+  'if [ -n "$grant" ] && { [ -w "${grant%/*}" ] || [ -f "$grant" ]; }; then',
+  ...beginHookRun,
+  'if [ -f "$grant" ]; then',
+  ...checkApproval,
+  'fi; fi;',
   requireStableHook,
 ].join(" ");
 
@@ -601,12 +616,13 @@ export function hookShim(): string {
   return worktreeShim(apiKeyHookEnvironment);
 }
 
-function worktreeShim(environment: string, launch = runApprovedHook, checkUpdate = true): string {
+function worktreeShim(environment: string, launch = runManagedHook, checkUpdate = true): string {
+  const fallback = launch === runManagedHook ? 'if [ -n "$active" ]; then "$hook" "$@"; exit $?; fi\n' : "";
   const preflight = checkUpdate ? `${findGrant}\n${requireStableHook}\n` : "";
   return shimWith(`${checkUpdate ? "" : findGrant + "\n"}${launch}
 unset JEV_LINT_CLOUD_HOOK
 ${environment}
-`, preflight);
+${fallback}`, preflight);
 }
 
 function legacyWorktreeShim(environment: string): string {
@@ -624,7 +640,8 @@ export function isLegacyShim(installed: string): boolean {
   const adcEnvironment = "unset JEV_LINT_GOOGLE_CLOUD_PROJECT\nexport JEV_LINT_API_KEY_HOOK=1";
   return installed === worktreeShim(adcEnvironment)
     || [adcEnvironment, apiKeyHookEnvironment].some(environment =>
-      installed === worktreeShim(environment, runSnapshot)
+      installed === worktreeShim(environment, runApprovedHook)
+      || installed === worktreeShim(environment, runSnapshot)
       || installed === worktreeShim(environment, runGrantByPath)
       || installed === worktreeShim(environment, runGrantByPath, false)
       || installed === legacyWorktreeShim(environment))

@@ -155,11 +155,11 @@ function installHook(opts: Options, out: Log, log: Log, which: "pre-commit" | "p
   let upgradedShim = false;
   let restoreGrant: (() => void) | undefined;
   try {
-    if (granted) {
+    if (opts.cloudHook || granted) {
       const prefix = basename(grant) + ".run.";
       const active = readdirSync(dirname(grant)).find(name => name.startsWith(prefix));
       if (active) {
-        log(`cannot update ${which} while a Cloud hook is running (${join(dirname(grant), active)})`);
+        log(`cannot update ${which} while the hook is running (${join(dirname(grant), active)})`);
         return 2;
       }
     }
