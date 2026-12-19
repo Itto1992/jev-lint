@@ -42,8 +42,13 @@ The shim and the commands for custom hook managers register each run
 in Git metadata as `jev-lint-cloud-<name>.run.<pid>` and remove that
 directory on exit. An approved Cloud hook skips the first push before
 registration when the branch has no upstream. It also skips the review
-when no project is set. If registration fails, API key reviews can still
-run. A Cloud review requires a registered run.
+when no project is set. Cloud reviews require registration in Git metadata.
+
+If Git metadata is read-only or the directory cannot be created, API key
+reviews use `.jev-lint/hooks/<name>.run.<pid>` instead. When neither
+location is writable, the hook compares the script before and after the
+review. If the script changed during an otherwise successful run, Git
+receives exit code 2. Retry with the updated hook.
 
 While a run is registered, enabling, refreshing or revoking Cloud for
 that hook exits with code 2. Retry after the review finishes. If a hook

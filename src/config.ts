@@ -570,12 +570,24 @@ export function cloudGrant(hook: string): string {
 const findGrant = `grant=$(git rev-parse --git-path "${cloudGrant('${hook##*/}')}" 2>/dev/null) || grant=`;
 const requireStableHook = 'if [ -n "$grant" ] && [ -e "$grant.lock" ]; then echo "jev-lint: hook update in progress or interrupted ($grant.lock)" >&2; exit 2; fi';
 const hasUpstream = "git rev-parse --abbrev-ref '@{upstream}' >/dev/null 2>&1";
+const hookVersion = '$(git hash-object --no-filters -- "$hook")';
 const trackHook = [
   'active=;',
-  'if [ -n "$grant" ] && [ -w "${grant%/*}" ] && mkdir "$grant.run.$$" 2>/dev/null; then',
-  'active="$grant.run.$$";',
-  `trap 'rmdir "$active"' 0; fi;`,
+  'if [ -n "$grant" ] && [ -w "${grant%/*}" ] && mkdir "$grant.run.$$" 2>/dev/null; then active="$grant.run.$$";',
+  'elif mkdir "$hook.run.$$" 2>/dev/null; then active="$hook.run.$$";',
+  `else selected=${hookVersion} || exit 2; fi;`,
+  `if [ -n "$active" ]; then trap 'rmdir "$active"' 0; fi;`,
   requireStableHook,
+].join(" ");
+
+const runApiKeyHook = [
+  'unset JEV_LINT_CLOUD_HOOK;',
+  apiKeyHookEnvironment.replaceAll("\n", "; ") + ";",
+  '"$hook" "$@" || exit $?;',
+  'if [ -z "$active" ]; then',
+  requireStableHook + ";",
+  `if [ "$selected" != "${hookVersion}" ]; then echo "jev-lint: hook changed during review, retry" >&2; exit 2; fi; fi;`,
+  'exit 0',
 ].join(" ");
 
 const runApprovedHook = [
@@ -585,7 +597,7 @@ const runApprovedHook = [
   'approved=$(cat "$grant" && printf .) || exit 2;',
   'if printf %s "${approved%.}" | cmp -s - "$hook"; then',
   requireStableHook + ";",
-  'if [ -z "$active" ]; then [ -n "$JEV_LINT_GOOGLE_CLOUD_PROJECT" ] || exit 0;',
+  'if [ "$active" != "$grant.run.$$" ]; then [ -n "$JEV_LINT_GOOGLE_CLOUD_PROJECT" ] || exit 0;',
   'echo "jev-lint: cannot register an active Cloud review ($grant)" >&2; exit 2; fi;',
   'unset JEV_LINT_API_KEY_HOOK;',
   'JEV_LINT_CLOUD_HOOK=1 sh -c "${approved%.}" "$hook" "$@"; exit $?; fi; fi;',
@@ -595,7 +607,7 @@ const runApprovedHook = [
 export function customHookCommand(name: string, cloud: boolean): string {
   const run = cloud
     ? `if [ -f "$grant" ]; then ${runApprovedHook}; fi`
-    : `${trackHook}; unset JEV_LINT_CLOUD_HOOK; ${apiKeyHookEnvironment.replaceAll("\n", "; ")}; "$hook" "$@"; exit $?`;
+    : `${trackHook}; ${runApiKeyHook}`;
   return `(root=$(git rev-parse --show-toplevel) || exit 0; hook="$root/.jev-lint/hooks/${name}"; ${findGrant}; ${requireStableHook}; [ -x "$hook" ] || exit 0; ${run}) || exit $?`;
 }
 
@@ -615,10 +627,7 @@ ${findGrant}
 ${requireStableHook}
 [ -x "$hook" ] || exit 0
 ${runApprovedHook}
-unset JEV_LINT_CLOUD_HOOK
-${apiKeyHookEnvironment}
-if [ -n "$active" ]; then "$hook" "$@"; exit $?; fi
-exec "$hook" "$@"
+${runApiKeyHook}
 `;
 }
 
