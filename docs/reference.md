@@ -365,8 +365,9 @@ selections from the configuration, command line and `JEV_LINT_MODEL`.
 With a Jev key present, older CLIs can interpret the selector as a Jev
 model name and send the input to the Jev endpoint. Unset
 `JEV_LINT_GOOGLE_CLOUD_PROJECT` in the hook environment. Before restoring
-older hooks, revoke each Cloud permission in each worktree. Review local
-edits first, then run `jev-lint init --pre-commit --force` or
+older hooks, stop active reviews and revoke each Cloud permission in each
+worktree. Follow the [hook migration steps](use-hooks.md#install) for
+older shims. Review local edits first, then run `jev-lint init --pre-commit --force` or
 `jev-lint init --pre-push --force` for the corresponding hook.
 
 Select the Cloud model in `.jev-lint.yaml` or `JEV_LINT_MODEL`. Each
