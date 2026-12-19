@@ -56,7 +56,7 @@ export function cmdInit(opts: Options, out: Log, log: Log): number {
   return 0;
 }
 
-function installHookFile(path: string, contents: string, mode: number, replace: boolean) {
+function installHookFile(path: string, contents: string | Buffer, mode: number, replace: boolean) {
   const dir = mkdtempSync(join(dirname(path), ".jev-lint-"));
   const temp = join(dir, "hook");
   try {
@@ -103,9 +103,12 @@ export function cmdInitHook(opts: Options, out: Log, log: Log, which: "pre-commi
     return 2;
   }
   try {
-    return installHook(opts, out, log, which, { root, hooksDir, grant });
-  } finally {
+    const result = installHook(opts, out, log, which, { root, hooksDir, grant });
     rmSync(lock, { force: true });
+    return result;
+  } catch (error) {
+    log(`hook update incomplete, check ${lock} before reinstalling: ${String(error).slice(0, 160)}`);
+    return 2;
   }
 }
 
@@ -139,6 +142,7 @@ function installHook(opts: Options, out: Log, log: Log, which: "pre-commit" | "p
     return 2;
   }
 
+  let restoreGrant: (() => void) | undefined;
   try {
     const generate = which === "pre-commit" ? initialHook : initialPushHook;
     if (writeBody) mkdirSync(bodyDir, { recursive: true });
@@ -153,16 +157,18 @@ function installHook(opts: Options, out: Log, log: Log, which: "pre-commit" | "p
       mkdirSync(hooksDir, { recursive: true });
       installHookFile(shimPath, shim, 0o755, legacy);
     }
-    if (opts.cloudHook) installHookFile(grant, generate(true), 0o600, granted);
-    if (writeBody) {
-      try { installHookFile(body, generate(opts.cloudHook), 0o755, bodyExists); }
-      catch (error) {
-        if (opts.cloudHook && !granted) rmSync(grant, { force: true });
-        throw error;
-      }
+    if (opts.cloudHook) {
+      if (granted && !lstatSync(grant).isFile()) throw new Error(`expected a regular file at ${grant}`);
+      const previous = granted ? readFileSync(grant) : null;
+      installHookFile(grant, generate(true), 0o600, granted);
+      restoreGrant = previous === null
+        ? () => rmSync(grant, { force: true })
+        : () => installHookFile(grant, previous, 0o600, true);
     }
+    if (writeBody) installHookFile(body, generate(opts.cloudHook), 0o755, bodyExists);
     if (!opts.cloudHook && granted) rmSync(grant);
   } catch (err: unknown) {
+    restoreGrant?.();
     log(`could not install ${which}: ${String(err).slice(0, 160)}`);
     return 2;
   }
