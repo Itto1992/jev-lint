@@ -2,8 +2,8 @@
  * `jev-lint init`: a starter config, or a git hook.
  */
 import { execFileSync } from "node:child_process";
-import { existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import { CONFIG_NAMES, cloudGrant, customCloudHook, hookShim, initialConfig, initialHook, initialPushHook, isLegacyShim } from "../config.ts";
 import { API_KEY_VARS, fromEnv } from "../jev.ts";
 import { loadRules, shippedRulesPath } from "../rules.ts";
@@ -98,15 +98,21 @@ export function cmdInitHook(opts: Options, out: Log, log: Log, which: "pre-commi
     log(`not inside a git repository, so there is nowhere to put a ${which} hook`);
     return 2;
   }
+  const paths = { root, hooksDir, grant };
   const lock = `${grant}.lock`;
   try {
     installHookFile(lock, `${process.pid}\n`, 0o600, false, log);
   } catch (error) {
+    if (!opts.force && !opts.cloudHook && !existsSync(lock) && !existsSync(grant)
+      && existsSync(join(hooksDir, which)) && !existsSync(join(root, ".jev-lint", "hooks", which))
+      && ["EACCES", "EPERM", "EROFS"].includes((error as NodeJS.ErrnoException).code ?? "")) {
+      return installHook(opts, out, log, which, paths);
+    }
     log(`could not lock ${which} at ${lock}: ${String(error).slice(0, 160)}`);
     return 2;
   }
   try {
-    const result = installHook(opts, out, log, which, { root, hooksDir, grant });
+    const result = installHook(opts, out, log, which, paths);
     rmSync(lock, { force: true });
     return result;
   } catch (error) {
@@ -136,7 +142,7 @@ function installHook(opts: Options, out: Log, log: Log, which: "pre-commit" | "p
   const writeShim = installed === undefined || (legacy && opts.force);
 
   const repairOrdinaryBody = !bodyExists && !granted && !opts.cloudHook;
-  if (!opts.force && !repairOrdinaryBody && (legacy || (granted && !opts.cloudHook && installed === shim))) {
+  if (!opts.force && ((legacy && !repairOrdinaryBody) || (granted && !opts.cloudHook))) {
     log(`Review ${relBody} and repeat init with --force to refresh the hook and its local mode.`);
     return 2;
   }
@@ -149,6 +155,14 @@ function installHook(opts: Options, out: Log, log: Log, which: "pre-commit" | "p
   let upgradedShim = false;
   let restoreGrant: (() => void) | undefined;
   try {
+    if (granted) {
+      const prefix = basename(grant) + ".run.";
+      const active = readdirSync(dirname(grant)).find(name => name.startsWith(prefix));
+      if (active) {
+        log(`cannot update ${which} while a Cloud hook is running (${join(dirname(grant), active)})`);
+        return 2;
+      }
+    }
     const generate = which === "pre-commit" ? initialHook : initialPushHook;
     if (writeBody) mkdirSync(bodyDir, { recursive: true });
     else {
