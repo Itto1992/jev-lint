@@ -36,24 +36,26 @@ mode. Repositories sharing a hooks directory and linked worktrees keep
 separate permissions. Reinstalling a hook without `--cloud-hook` and with
 `--force` revokes its permission in the current worktree.
 
-A Cloud review requires writable Git metadata. An edited hook can still
-run in API key mode with read-only metadata. A Cloud hook without a
-project skips the review.
+The shim and the commands for custom hook managers register each run
+in Git metadata as `jev-lint-cloud-<name>.run.<pid>` and remove that
+directory on exit. An approved Cloud hook skips the first push before
+registration when the branch has no upstream. It also skips the review
+when no project is set. If registration fails, API key reviews can still
+run. A Cloud review requires a registered run.
 
-With writable Git metadata, the shim creates a directory named
-`jev-lint-cloud-<name>.run.<pid>` before selecting the review and removes
-it when the hook exits. Enabling, refreshing or revoking Cloud for that
-hook exits with code 2 during the run. Retry the command after the review
-finishes. If a hook was interrupted, check that the hook and its review
-processes have stopped before removing the empty directory reported by
-`init`.
+While a run is registered, enabling, refreshing or revoking Cloud for
+that hook exits with code 2. Retry after the review finishes. If a hook
+was interrupted, check that the hook and its review processes have stopped
+before removing the empty directory reported by `init`.
 
 Cloud permission changes hold a worktree-local lock. A competing install
-or a hook invoked during the update exits with code 2. If replacing the hook
-fails, the installer restores the previous Cloud permission. An interruption
-or a failed restore can leave the lock in place. Check that the process ID
-in the reported file has stopped, remove that lock and repeat the intended
-`init` command with `--force` before committing or pushing.
+or a hook invoked during the update exits with code 2. If installation
+fails, the installer restores the previous hook and Cloud permission.
+An interruption or a failed restore can leave the lock in place. Check
+that the process ID in the reported file has stopped and recover any
+local edits from the backup path printed on failure. Remove the lock and
+repeat the intended `init` command with `--force` before committing or
+pushing.
 
 Both paths are asked of git (`git rev-parse --git-path hooks`, `git
 rev-parse --show-toplevel`) rather than assumed to be `.git/hooks` and the
@@ -72,7 +74,9 @@ mismatch stops installation with exit 2. Review local edits before using
 If the ordinary hook body is missing and this worktree has no Cloud
 permission, rerun `init` to restore it. With an existing shim, restoring
 the body or refreshing it with `--force` only needs write access to the
-working tree.
+working tree. When Git metadata is read-only, the installer locks
+`.jev-lint/hooks/.<name>.lock` during this repair and refuses concurrent
+Cloud installation with exit code 2.
 
 `--force` regenerates the tracked hook. The installer only creates a shim
 at an unused path. If an older jev-lint shim is present, `--force` and

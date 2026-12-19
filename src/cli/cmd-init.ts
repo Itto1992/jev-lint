@@ -56,17 +56,46 @@ export function cmdInit(opts: Options, out: Log, log: Log): number {
   return 0;
 }
 
-function installHookFile(path: string, contents: string | Buffer, mode: number, replace: boolean, log: Log) {
-  const dir = mkdtempSync(join(dirname(path), ".jev-lint-"));
-  const temp = join(dir, "hook");
-  try {
-    writeFileSync(temp, contents, { mode, flag: "wx" });
-    if (replace) renameSync(temp, path);
-    else linkSync(temp, path);
-  } finally {
-    try { rmSync(dir, { recursive: true, force: true }); }
-    catch (error) { log(`could not remove temporary directory ${dir}: ${String(error).slice(0, 160)}`); }
+type HookChange = { path: string; dir: string; previous: string | null };
+
+function cleanHookDirectory(dir: string, log: Log) {
+  try { rmSync(dir, { recursive: true, force: true }); }
+  catch (error) { log(`could not remove temporary directory ${dir}: ${String(error).slice(0, 160)}`); }
+}
+
+function rollbackHookFiles(pending: HookChange[], log: Log) {
+  const failed: string[] = [];
+  for (const { previous, path, dir } of pending.reverse()) {
+    try {
+      if (previous) renameSync(previous, path);
+      else rmSync(path, { force: true });
+      cleanHookDirectory(dir, log);
+    } catch (error) {
+      log(`could not restore ${path} from ${dir}: ${String(error).slice(0, 160)}`);
+      failed.push(path);
+    }
   }
+  if (failed.length) throw new Error(`could not restore ${failed.join(", ")}`);
+}
+
+function installHookFile(path: string, contents: string | null, mode: number, replace: boolean, log: Log, pending?: HookChange[]) {
+  const dir = mkdtempSync(join(dirname(path), ".jev-lint-"));
+  const previous = pending && replace ? join(dir, "previous") : null;
+  try {
+    if (previous) linkSync(path, previous);
+    if (contents === null) rmSync(path);
+    else {
+      const temp = join(dir, "hook");
+      writeFileSync(temp, contents, { mode, flag: "wx" });
+      if (replace) renameSync(temp, path);
+      else linkSync(temp, path);
+    }
+  } catch (error) {
+    cleanHookDirectory(dir, log);
+    throw error;
+  }
+  if (pending) pending.push({ path, dir, previous });
+  else cleanHookDirectory(dir, log);
 }
 
 /**
@@ -91,19 +120,28 @@ export function cmdInitHook(opts: Options, out: Log, log: Log, which: "pre-commi
     log(`not inside a git repository, so there is nowhere to put a ${which} hook`);
     return 2;
   }
-  const paths = { root, hooksDir, grant };
-  const lock = `${grant}.lock`;
+  const grantLock = `${grant}.lock`;
+  const repairLock = join(root, ".jev-lint", "hooks", `.${which}.lock`);
+  const acquire = (path: string) => installHookFile(path, `${process.pid}\n`, 0o600, false, log);
+  let lock = grantLock;
   try {
-    installHookFile(lock, `${process.pid}\n`, 0o600, false, log);
-  } catch (error) {
-    if (!opts.cloudHook && ["EACCES", "EPERM", "EROFS"].includes((error as NodeJS.ErrnoException).code ?? "")) {
-      return installHook(opts, out, log, which, { ...paths, readOnly: true });
+    try { acquire(grantLock); }
+    catch (error) {
+      if (opts.cloudHook || !["EACCES", "EPERM", "EROFS"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+      lock = repairLock;
+      mkdirSync(dirname(lock), { recursive: true });
+      acquire(lock);
     }
+  } catch (error) {
     log(`could not lock ${which} at ${lock}: ${String(error).slice(0, 160)}`);
     return 2;
   }
   try {
-    const result = installHook(opts, out, log, which, paths);
+    const readOnly = lock === repairLock;
+    const otherLock = readOnly ? grantLock : repairLock;
+    let result = 2;
+    if (lstatSync(otherLock, { throwIfNoEntry: false })) log(`Cannot update ${which} while ${otherLock} exists.`);
+    else result = installHook(opts, out, log, which, { root, hooksDir, grant, readOnly });
     rmSync(lock, { force: true });
     return result;
   } catch (error) {
@@ -113,7 +151,7 @@ export function cmdInitHook(opts: Options, out: Log, log: Log, which: "pre-commi
 }
 
 function installHook(opts: Options, out: Log, log: Log, which: "pre-commit" | "pre-push",
-  { root, hooksDir, grant, readOnly }: { root: string; hooksDir: string; grant: string; readOnly?: boolean }): number {
+  { root, hooksDir, grant, readOnly }: { root: string; hooksDir: string; grant: string; readOnly: boolean }): number {
   const bodyDir = join(root, ".jev-lint", "hooks");
   const body = join(bodyDir, which);
   const shimPath = join(hooksDir, which);
@@ -132,7 +170,7 @@ function installHook(opts: Options, out: Log, log: Log, which: "pre-commit" | "p
   const writeBody = !bodyExists || opts.force;
   const writeShim = installed === undefined;
 
-  if (readOnly && (writeShim || granted || existsSync(`${grant}.lock`))) {
+  if (readOnly && (writeShim || granted)) {
     log(`cannot update ${which} with read-only Git metadata`);
     return 2;
   }
@@ -150,7 +188,7 @@ function installHook(opts: Options, out: Log, log: Log, which: "pre-commit" | "p
     return 2;
   }
 
-  let restoreGrant: (() => void) | undefined;
+  const pending: HookChange[] = [];
   try {
     if (opts.cloudHook || granted) {
       const prefix = basename(grant) + ".run.";
@@ -171,22 +209,18 @@ function installHook(opts: Options, out: Log, log: Log, which: "pre-commit" | "p
       }
     }
     if (writeShim) mkdirSync(hooksDir, { recursive: true });
-    if (opts.cloudHook) {
+    if (opts.cloudHook || granted) {
       if (granted && !lstatSync(grant).isFile()) throw new Error(`expected a regular file at ${grant}`);
-      const previous = granted ? readFileSync(grant) : null;
-      installHookFile(grant, generate(true), 0o600, granted, log);
-      restoreGrant = previous === null
-        ? () => rmSync(grant, { force: true })
-        : () => installHookFile(grant, previous, 0o600, true, log);
+      installHookFile(grant, opts.cloudHook ? generate(true) : null, 0o600, granted, log, pending);
     }
-    if (writeBody) installHookFile(body, generate(opts.cloudHook), 0o755, bodyExists, log);
-    if (!opts.cloudHook && granted) rmSync(grant);
+    if (writeBody) installHookFile(body, generate(opts.cloudHook), 0o755, bodyExists, log, writeShim ? pending : undefined);
     if (writeShim) installHookFile(shimPath, shim, 0o755, false, log);
   } catch (err: unknown) {
-    restoreGrant?.();
     log(`could not install ${which}: ${String(err).slice(0, 160)}`);
+    rollbackHookFiles(pending, log);
     return 2;
   }
+  for (const { dir } of pending) cleanHookDirectory(dir, log);
 
   if (opts.format === "json") {
     out(JSON.stringify({ wrote: writeBody ? body : null, shim: writeShim ? shimPath : null, hook: which }, null, 2));
