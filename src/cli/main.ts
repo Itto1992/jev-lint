@@ -10,7 +10,7 @@ import { parseArgs, USAGE, type Deps, type Log } from "./args.ts";
 import { cmdCalibrate, cmdGaps } from "./cmd-calibrate.ts";
 import { cmdCheck } from "./cmd-check.ts";
 import { cmdScan } from "./cmd-scan.ts";
-import { configuredModel, gitHookMode, resolveContext, skipHookForModel } from "./context.ts";
+import { configuredModel, gitHookMode, resolveContext } from "./context.ts";
 import { cmdEval } from "./cmd-eval.ts";
 import { cmdInit } from "./cmd-init.ts";
 import { cmdReplay } from "./cmd-replay.ts";
@@ -114,9 +114,10 @@ export async function main(argv: string[], deps: Deps = {}): Promise<number> {
   const context = resolveContext(opts, rest, log, {
     ledgerMigration: command === "ledger" && opts.paths[0] === "migrate",
     precommit: opts.staged && directHook,
-    hook: directHook ? hook : null,
+    run: command === "run",
+    hook: directHook || command === "run" || (hook === "marked" && command === "check") ? hook : null,
   });
-  const skipHook = () => {
+  if (context === undefined) {
     if (hook === "ambiguous") {
       log("jev-lint: cannot distinguish a Git alias from a hook. Pass --model for a manual Cloud review or --cloud-hook to enable Cloud in a hook.");
       return 3;
@@ -124,8 +125,7 @@ export async function main(argv: string[], deps: Deps = {}): Promise<number> {
     log(hook === "cloud" ? "jev-lint: skipping the Google Cloud hook because no Cloud model was selected"
       : "jev-lint: skipping Google Cloud review in an API key hook; install with --cloud-hook to enable it");
     return 0;
-  };
-  if (context === undefined) return skipHook();
+  }
   if (!context) return 2;
   const { config, configPath, baseDir, argPaths, cachePath } = context;
   if (command === "ledger") return cmdLedger({ ...opts, paths: argPaths }, out, log, { baseDir, cachePath });
@@ -150,16 +150,8 @@ export async function main(argv: string[], deps: Deps = {}): Promise<number> {
     opts.dryRun || opts.compare || opts.replay || (opts.accept && opts.acceptLast),
   );
 
-  const selected = selectForRun(command, opts, config, argPaths, log, baseDir, configPath !== null);
+  const selected = context.runSelection ?? selectForRun(command, opts, config, argPaths, log, baseDir, configPath !== null);
   if (!selected) return 2;
-  if (command === "run") {
-    if (selected.command === "commits") {
-      if (skipHookForModel(hook, opts)) return skipHook();
-    } else if (opts.cloudHook) {
-      log("run --cloud-hook requires a Git rule");
-      return 2;
-    }
-  }
   const { rules, rangeArg } = selected;
   command = selected.command;
   if (opts.explainScope) return cmdScope(command, rules, opts, out, log);

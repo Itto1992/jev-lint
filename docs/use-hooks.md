@@ -243,8 +243,9 @@ report.
 
 For husky, lefthook or another hook manager, install jev-lint locally
 and run the CLI directly. Set `JEV_LINT_API_KEY_HOOK=1` in the hook to
-use API keys and skip Cloud models. For Cloud review, omit that variable
-and add `--cloud-hook` to each command. This applies to `review`, `commits`
+use API keys and skip Cloud models for `check`, `run`, `review` and `commits`,
+including file rules. For Cloud review, omit that variable and add
+`--cloud-hook` to each command. This flag applies to `review`, `commits`
 and `run` with a commit or change rule, for example
 `jev-lint run git/diff-follows-instructions --staged --cloud-hook`.
 
