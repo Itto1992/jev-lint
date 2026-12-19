@@ -11,9 +11,7 @@ import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { CACHE_SCHEMA, readCacheEntry } from "../cache.ts";
 import { answeringModel } from "../model.ts";
-import { DEFAULT_DOCUMENT_LEDGER, DOCUMENT_QUESTION, documentJudgmentKey, loadDocumentLedger, parseDocumentManifest, prepareDocuments } from "../documents.ts";
-import { relationDigest } from "../relation-contract.ts";
-import { prepareQuestion } from "../relation-questions.ts";
+import { DEFAULT_DOCUMENT_LEDGER, DOCUMENT_QUESTION_DIGEST, documentJudgmentKey, loadDocumentLedger, parseDocumentManifest, prepareDocuments } from "../documents.ts";
 import { Ledger } from "../ledger.ts";
 import { describeMigration, migrateLegacyFile, type MigrationResult } from "../legacy-ledger.ts";
 import { standaloneModel } from "./context.ts";
@@ -61,15 +59,18 @@ export function cmdLedger(opts: Options, out: Log, log: Log, { baseDir, cachePat
         }
         // The id the scanning client keyed its answers on, not the requested string.
         const model = answeringModel(standaloneModel(opts, process.cwd()), opts.baseUrl);
-        const questionDigest = relationDigest({ q0000: prepareQuestion(DOCUMENT_QUESTION) });
-        const live = new Set(input.comparisons.map((c) => documentJudgmentKey(c, questionDigest, model)));
-        summary = run(loadDocumentLedger(resolve(opts.ledger ?? DEFAULT_DOCUMENT_LEDGER)), live, opts.dryRun);
+        const live = new Set(input.comparisons.map((c) => documentJudgmentKey(c, DOCUMENT_QUESTION_DIGEST, model)));
+        const ledger = loadDocumentLedger(resolve(opts.ledger ?? DEFAULT_DOCUMENT_LEDGER), model);
+        for (const { key, value } of ledger.entries()) {
+          if (value.model !== model || value.questionDigest !== DOCUMENT_QUESTION_DIGEST) live.add(key);
+        }
+        summary = run(ledger, live, opts.dryRun);
       } else {
         const dir = opts.ledger ? resolve(opts.ledger) : cachePath;
         if (!dir) throw new Error("the verdict cache is disabled; name a ledger with --ledger");
         const verdicts = Ledger.load(dir, CACHE_SCHEMA, readCacheEntry);
         // A directory of document judgments compacts too; without a manifest it only loses duplicates.
-        summary = run<unknown>(verdicts.sources.length ? verdicts : loadDocumentLedger(dir), null, opts.dryRun);
+        summary = run<unknown>(verdicts.sources.length ? verdicts : loadDocumentLedger(dir, opts.model), null, opts.dryRun);
       }
       if (opts.format === "json") out(JSON.stringify(summary, null, 2));
       else out(`${opts.dryRun ? "would keep" : "kept"} ${summary.kept} entr${summary.kept === 1 ? "y" : "ies"} and drop ${summary.dropped}, folding ${summary.files} file(s) in ${summary.dir}`);

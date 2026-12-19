@@ -2,9 +2,9 @@
  * `jev-lint init`: a starter config, or a git hook.
  */
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
-import { CONFIG_NAMES, hookShim, initialConfig, initialHook, initialPushHook } from "../config.ts";
+import { existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
+import { CONFIG_NAMES, cloudGrant, customHookCommand, hookShim, initialConfig, initialHook, initialPushHook, isLegacyShim } from "../config.ts";
 import { API_KEY_VARS, fromEnv } from "../jev.ts";
 import { loadRules, shippedRulesPath } from "../rules.ts";
 import type { Options, Log } from "./args.ts";
@@ -56,6 +56,19 @@ export function cmdInit(opts: Options, out: Log, log: Log): number {
   return 0;
 }
 
+function installHookFile(path: string, contents: string | Buffer, mode: number, replace: boolean, log: Log) {
+  const dir = mkdtempSync(join(dirname(path), ".jev-lint-"));
+  const temp = join(dir, "hook");
+  try {
+    writeFileSync(temp, contents, { mode, flag: "wx" });
+    if (replace) renameSync(temp, path);
+    else linkSync(temp, path);
+  } finally {
+    try { rmSync(dir, { recursive: true, force: true }); }
+    catch (error) { log(`could not remove temporary directory ${dir}: ${String(error).slice(0, 160)}`); }
+  }
+}
+
 /**
  * `init --pre-commit` / `init --pre-push`: write the hook's body into the
  * repository and a shim into git's own hooks directory.
@@ -63,84 +76,115 @@ export function cmdInit(opts: Options, out: Log, log: Log): number {
  * Both paths are asked of git rather than assumed (`.git/hooks` for the
  * shim, the working tree's root for the body), because a worktree's hooks
  * live in the main repository and `core.hooksPath` can move them anywhere.
- *
- * The body and the shim are overwritten independently, not as one
- * all-or-nothing write, because the most common case this command has to
- * handle is a fresh clone of a repository that already commits its body:
- * `.jev-lint/hooks/<name>` arrived with the clone, `<git hooks dir>/<name>`
- * did not, and refusing to act just because the body is "already there"
- * would leave the one thing `init` is for -- installing the shim -- undone.
- * So: the **body** is written when it is missing, or with `--force`; the
- * **shim** is written when it is missing, or with `--force`. When neither
- * can be written -- both already there, no `--force` -- that is the one
- * refusal. An existing shim that is not written is reported two different
- * ways depending on what it holds: one already exactly ours needs nothing
- * said beyond that; anything else is presumed to be husky's or a task
- * runner's, and the right move there is one line added to it, which is
- * printed rather than silently overwritten.
  */
 export function cmdInitHook(opts: Options, out: Log, log: Log, which: "pre-commit" | "pre-push"): number {
   let hooksDir: string;
+  let grant: string;
   let root: string;
   try {
     // git's own "not a git repository" is caught and reworded below.
-    hooksDir = execFileSync("git", ["rev-parse", "--git-path", "hooks"], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
-    root = execFileSync("git", ["rev-parse", "--show-toplevel"], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+    const gitPath = (...args: string[]) => execFileSync("git", ["rev-parse", ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trimEnd();
+    hooksDir = gitPath("--git-path", "hooks");
+    grant = gitPath("--git-path", cloudGrant(which));
+    root = gitPath("--show-toplevel");
   } catch {
     log(`not inside a git repository, so there is nowhere to put a ${which} hook`);
     return 2;
   }
+  const paths = { root, hooksDir, grant };
+  const lock = `${grant}.lock`;
+  try {
+    installHookFile(lock, `${process.pid}\n`, 0o600, false, log);
+  } catch (error) {
+    if (!opts.cloudHook && ["EACCES", "EPERM", "EROFS"].includes((error as NodeJS.ErrnoException).code ?? "")) {
+      return installHook(opts, out, log, which, { ...paths, readOnly: true });
+    }
+    log(`could not lock ${which} at ${lock}: ${String(error).slice(0, 160)}`);
+    return 2;
+  }
+  try {
+    const result = installHook(opts, out, log, which, paths);
+    rmSync(lock, { force: true });
+    return result;
+  } catch (error) {
+    log(`hook update incomplete, check ${lock} before reinstalling: ${String(error).slice(0, 160)}`);
+    return 2;
+  }
+}
+
+function installHook(opts: Options, out: Log, log: Log, which: "pre-commit" | "pre-push",
+  { root, hooksDir, grant, readOnly }: { root: string; hooksDir: string; grant: string; readOnly?: boolean }): number {
   const bodyDir = join(root, ".jev-lint", "hooks");
   const body = join(bodyDir, which);
   const shimPath = join(hooksDir, which);
   const relBody = `.jev-lint/hooks/${which}`;
 
   const bodyExists = existsSync(body);
-  const shimExists = existsSync(shimPath);
-  // Only for the message below: an existing shim that already matches ours
-  // exactly is not "someone else's hook" to warn about, just nothing left
-  // to do -- distinct from *whether* to write it, which stays plain
-  // exists-or-not so re-running with nothing changed still refuses.
-  const shimIsOurs = shimExists && (() => {
-    try {
-      return readFileSync(shimPath, "utf8") === hookShim();
-    } catch {
-      return false;
-    }
-  })();
-  // `--force` is about the body, which is ours and which someone may have
-  // hand-edited. It deliberately does NOT reach the shim: git's hooks
-  // directory is shared, the file there is as likely to be husky's or a task
-  // runner's as ours, and `--force` on a command whose subject is the body
-  // is not consent to replace somebody else's hook. A shim that is ours is
-  // rewritten anyway -- identical bytes, nothing to warn about -- and one
-  // that is neither ours nor absent gets the line to add printed instead.
-  // Taking it over is a deletion the person does themselves.
+  const shim = hookShim();
+  const granted = existsSync(grant);
+  let installed: string | undefined;
+  try {
+    const file = lstatSync(shimPath, { throwIfNoEntry: false });
+    if (file) installed = file.isFile() ? readFileSync(shimPath, "utf8") : "";
+  } catch { installed = ""; }
+  const legacy = installed !== undefined && isLegacyShim(installed);
+  const shimIsOurs = installed === shim || legacy;
   const writeBody = !bodyExists || opts.force;
-  // The shim is written when it is missing, and otherwise not at all. One
-  // that is already ours needs nothing; one that is not is as likely to be
-  // husky's or a task runner's as anything, and `--force` deliberately does
-  // not reach it -- the flag's subject is the body, this tool's own file,
-  // and someone refreshing that has not consented to losing another tool's
-  // hook. Taking the shim over is a deletion they do themselves.
-  const writeShim = !shimExists;
+  const writeShim = installed === undefined;
 
-  if (!writeBody && !writeShim) {
+  if (readOnly && (writeShim || granted || existsSync(`${grant}.lock`))) {
+    log(`cannot update ${which} with read-only Git metadata`);
+    return 2;
+  }
+  if (legacy && (opts.force || opts.cloudHook || granted)) {
+    log(`Stop older ${which} hooks and their reviews in all shared checkouts. Inspect and move ${shimPath} aside, then repeat init.`);
+    return 2;
+  }
+  if (!opts.force && granted && !opts.cloudHook) {
+    log(`Review ${relBody} and repeat init with --force to refresh the hook and its local mode.`);
+    return 2;
+  }
+
+  if (!writeBody && !writeShim && (!opts.cloudHook || granted)) {
     log(`${body} already exists; pass --force to overwrite it`);
     return 2;
   }
 
+  let restoreGrant: (() => void) | undefined;
   try {
-    if (writeBody) {
-      mkdirSync(bodyDir, { recursive: true });
-      writeFileSync(body, which === "pre-commit" ? initialHook() : initialPushHook(), { mode: 0o755 });
+    if (opts.cloudHook || granted) {
+      const prefix = basename(grant) + ".run.";
+      const active = readdirSync(dirname(grant), { withFileTypes: true }).find(entry =>
+        entry.isDirectory() && entry.name.startsWith(prefix) && /^[1-9]\d*$/.test(entry.name.slice(prefix.length)));
+      if (active) {
+        log(`Cannot update ${which} while a hook is active. After an interruption, verify that the hook and its reviews have stopped before removing ${join(dirname(grant), active.name)}.`);
+        return 2;
+      }
     }
-    if (writeShim) {
-      mkdirSync(hooksDir, { recursive: true });
-      writeFileSync(shimPath, hookShim(), { mode: 0o755 });
+    const generate = which === "pre-commit" ? initialHook : initialPushHook;
+    if (writeBody) mkdirSync(bodyDir, { recursive: true });
+    else {
+      const tracked = readFileSync(body, "utf8");
+      if (opts.cloudHook ? tracked !== generate(true) : tracked.includes("--cloud-hook")) {
+        log(`${relBody} does not match the requested --cloud-hook setting. Review the file and repeat init with the matching mode or --force to replace it.`);
+        return 2;
+      }
     }
+    if (writeShim) mkdirSync(hooksDir, { recursive: true });
+    if (opts.cloudHook) {
+      if (granted && !lstatSync(grant).isFile()) throw new Error(`expected a regular file at ${grant}`);
+      const previous = granted ? readFileSync(grant) : null;
+      installHookFile(grant, generate(true), 0o600, granted, log);
+      restoreGrant = previous === null
+        ? () => rmSync(grant, { force: true })
+        : () => installHookFile(grant, previous, 0o600, true, log);
+    }
+    if (writeBody) installHookFile(body, generate(opts.cloudHook), 0o755, bodyExists, log);
+    if (!opts.cloudHook && granted) rmSync(grant);
+    if (writeShim) installHookFile(shimPath, shim, 0o755, false, log);
   } catch (err: unknown) {
-    log(`could not write ${writeBody ? body : shimPath}: ${String(err).slice(0, 160)}`);
+    restoreGrant?.();
+    log(`could not install ${which}: ${String(err).slice(0, 160)}`);
     return 2;
   }
 
@@ -159,7 +203,7 @@ export function cmdInitHook(opts: Options, out: Log, log: Log, which: "pre-commi
     out(`${shimPath} already points at it`);
   } else {
     out(`${shimPath} already exists and was left alone; add this line to it:`);
-    out(`  "$(git rev-parse --show-toplevel)"/${relBody}`);
+    out(`  ${customHookCommand(which, opts.cloudHook)}`);
   }
   out("");
   out("The hook itself is tracked in the repository, so it is reviewed like");
@@ -167,6 +211,12 @@ export function cmdInitHook(opts: Options, out: Log, log: Log, which: "pre-commi
   out("silently when it is not there -- a clone that has the shim before it");
   out("has the body can still commit.");
   out("");
+  if (!writeBody) return 0;
+  if (opts.cloudHook) {
+    out("The hook uses ./node_modules/.bin/jev-lint when JEV_LINT_GOOGLE_CLOUD_PROJECT");
+    out("is set and a Google Cloud model is selected.");
+    return 0;
+  }
   if (which === "pre-commit") {
     out("It reviews the staged diff and judges it against AGENTS.md (CLAUDE.md fallback)");
     out("on every commit, prints what it finds, and blocks only on a rule with");
