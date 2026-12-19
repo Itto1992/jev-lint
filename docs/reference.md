@@ -1536,9 +1536,10 @@ model for `replayDocuments(input, ledger)`. Pass `{ model }` as the third
 argument to replay a different project's answers from the same ledger.
 
 `jev-lint ledger compact` folds a ledger's files into one. With
-`--document-manifest`, it prunes obsolete answers for the selected model
-and, on Google Cloud, the selected project. It keeps other models' and
-projects' answers and older entries without a recorded model. An incomplete
+`--document-manifest`, it prunes obsolete answers to the default question
+for the selected model and, on Google Cloud, the selected project. It
+keeps answers to other questions, answers for other models or projects,
+and older entries missing the model or question digest. An incomplete
 snapshot (a missing source or selector) prevents compaction. Without a manifest, the
 verdict cache loses only duplicates. Run it on the main branch: it removes
 only the files it read, and entries keep their time, so a branch that adds a
