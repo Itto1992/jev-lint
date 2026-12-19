@@ -1,7 +1,9 @@
 import { strict as assert } from "node:assert";
 import { execFileSync, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, linkSync, mkdtempSync, readFileSync, statSync, writeFileSync, rmSync, mkdirSync, realpathSync } from "node:fs";
+import fs, { existsSync, linkSync, mkdtempSync, readFileSync, statSync, writeFileSync, rmSync, mkdirSync, realpathSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import { mock } from "node:test";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { applyConfig, findConfig, hookShim, initialConfig, initialHook, initialPushHook, loadConfig, precommitRules } from "../src/config.ts";
@@ -697,6 +699,48 @@ await testAsync("config: a failed Cloud grant leaves the previous hook active", 
     assert.equal(readFileSync(body, "utf8"), previous);
     rmSync(grant, { recursive: true });
     assert.equal((await enable()).code, 0);
+  } finally { process.chdir(here); rmSync(dir, { recursive: true, force: true }); }
+});
+
+await testAsync("config: a failed Cloud body replacement keeps the previous approved review active", async () => {
+  const here = process.cwd(), dir = realpathSync(mkdtempSync(join(tmpdir(), "jev-refresh-failure-")));
+  try {
+    process.chdir(dir);
+    execFileSync("git", ["init", "-q"]);
+    const install = () => runInit(["init", "--pre-commit", "--cloud-hook", "--force"]);
+    assert.equal((await install()).code, 0);
+    const body = join(dir, ".jev-lint/hooks/pre-commit");
+    const previous = '#!/bin/sh\n[ "$JEV_LINT_CLOUD_HOOK" = 1 ] && exit 1\nexit 0\n';
+    writeFileSync(body, previous);
+    writeFileSync(".git/jev-lint-cloud-pre-commit", previous);
+    const run = () => spawnSync("git", ["hook", "run", "pre-commit"]).status;
+    assert.equal(run(), 1);
+    const failUpdate = async (keepFailing: boolean) => {
+      let failed = false;
+      const rename = fs.renameSync;
+      const failure = mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+        if (to === body || (failed && keepFailing)) {
+          failed = true;
+          throw new Error("body replacement failed");
+        }
+        rename(from, to);
+      });
+      try {
+        syncBuiltinESMExports();
+        const result = await install();
+        assert.equal(result.code, 2);
+        assert.match(result.log, /body replacement failed/);
+      } finally {
+        failure.mock.restore();
+        syncBuiltinESMExports();
+      }
+    };
+    await failUpdate(false);
+    assert.equal(run(), 1);
+    await failUpdate(true);
+    assert.equal(run(), 2);
+    rmSync(".git/jev-lint-cloud-pre-commit.lock");
+    assert.equal((await install()).code, 0);
   } finally { process.chdir(here); rmSync(dir, { recursive: true, force: true }); }
 });
 
