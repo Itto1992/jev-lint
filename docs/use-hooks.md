@@ -24,11 +24,12 @@ For [Google Cloud](reference.md#google-cloud), install either hook with
 Default hooks skip Cloud models and unset `JEV_LINT_GOOGLE_CLOUD_PROJECT`
 and `JEV_LINT_GOOGLE_ACCESS_TOKEN` before starting `npx`.
 Before exporting a short-lived token in a shell that runs older hooks,
-review local changes and refresh each installed hook with `init` and
-`--force`. Keep the token scoped to the review step in CI.
+follow the migration steps below for each installed hook. In CI, keep
+the token scoped to the review step.
 
-Each command writes a tracked hook at `.jev-lint/hooks/<name>` and a
-shim at `<git hooks dir>/<name>`. Run `init` with `--cloud-hook` for each
+Each command installs a tracked hook at `.jev-lint/hooks/<name>` and
+creates a missing shim at `<git hooks dir>/<name>`.
+Run `init` with `--cloud-hook` for each
 hook in each worktree that should use Cloud. The installer saves the
 approved script at `git rev-parse --git-path jev-lint-cloud-<name>`.
 The shim runs that local copy with Cloud access only while the tracked
@@ -36,6 +37,10 @@ hook matches it byte for byte. An older or edited hook runs in API key
 mode. Repositories sharing a hooks directory and linked worktrees keep
 separate permissions. Reinstalling a hook without `--cloud-hook` and with
 `--force` revokes its permission in the current worktree.
+
+A Cloud review requires writable Git metadata. An edited hook can still
+run in API key mode with read-only metadata. A Cloud hook without a
+project skips the review.
 
 With writable Git metadata, the shim creates a directory named
 `jev-lint-cloud-<name>.run.<pid>` before selecting the review and removes
@@ -45,8 +50,8 @@ finishes. If a hook was interrupted, check that the hook and its review
 processes have stopped before removing the empty directory reported by
 `init`.
 
-Each hook update holds a worktree-local lock. A competing install or a
-hook invoked during the update exits with code 2. If replacing the hook
+Cloud permission changes hold a worktree-local lock. A competing install
+or a hook invoked during the update exits with code 2. If replacing the hook
 fails, the installer restores the previous Cloud permission. An interruption
 or a failed restore can leave the lock in place. Check that the process ID
 in the reported file has stopped, remove that lock and repeat the intended
@@ -66,18 +71,23 @@ install time. With that flag, `init` expects the generated Cloud hook. A
 mismatch stops installation with exit 2. Review local edits before using
 `--force` to regenerate the hook in the requested mode.
 
-If only the ordinary hook body is missing and this worktree has no
-Cloud permission, rerun `init` for that hook to restore the body while
-keeping the shared shim in place. This repair only needs write access
-to the working tree.
+If the ordinary hook body is missing and this worktree has no Cloud
+permission, rerun `init` to restore it. With an existing shim, restoring
+the body or refreshing it with `--force` only needs write access to the
+working tree.
 
-Use `--force` to refresh an older installation or change modes. It
-regenerates the tracked hook and updates an unmodified jev-lint shim.
-After replacing a shared older shim, repeat the Cloud installation in
-each checkout that needs it. For a custom shim or a hook owned by another
-manager, `init` leaves the file in place and prints the line to add.
-Replace any previous Cloud line with the new one. It skips the review
-if permission is absent or the tracked hook has changed.
+`--force` regenerates the tracked hook. The installer only creates a shim
+at an unused path. If an older jev-lint shim is present, `--force` and
+Cloud mode changes stop with code 2. To migrate the shim, first stop
+hooks and their review processes in every checkout that shares it.
+Inspect the shim at the path reported by `init` and move it aside. Run
+`init` again with the intended flags before resuming Git operations.
+Repeat the Cloud installation in each checkout that needs it.
+
+For a hook managed by another tool, `init` prints the line to add.
+Replace any previous Cloud line with the new one after stopping older
+reviews. It skips the review if permission is absent or the tracked hook
+has changed.
 
 For example, a default install prints the following command.
 

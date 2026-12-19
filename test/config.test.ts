@@ -1,7 +1,7 @@
 import { strict as assert } from "node:assert";
 import { execFileSync, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import fs, { existsSync, linkSync, mkdtempSync, readFileSync, statSync, writeFileSync, rmSync, mkdirSync, realpathSync } from "node:fs";
+import fs, { existsSync, mkdtempSync, readFileSync, statSync, writeFileSync, rmSync, mkdirSync, realpathSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { mock } from "node:test";
 import { tmpdir } from "node:os";
@@ -790,11 +790,54 @@ await testAsync("config: ordinary hook repair works with read-only Git metadata"
       const result = await runInit(["init", "--pre-commit"]);
       assert.equal(result.code, 0, result.log);
       assert.equal(readFileSync(".jev-lint/hooks/pre-commit", "utf8"), initialHook());
+      writeFileSync(".jev-lint/hooks/pre-commit", "edited");
+      const refreshed = await runInit(["init", "--pre-commit", "--force"]);
+      assert.equal(refreshed.code, 0, refreshed.log);
+      assert.equal(readFileSync(".jev-lint/hooks/pre-commit", "utf8"), initialHook());
       assert.equal(readFileSync(shim, "utf8"), hookShim());
     } finally {
       restricted.mock.restore();
       syncBuiltinESMExports();
     }
+  } finally { process.chdir(here); rmSync(dir, { recursive: true, force: true }); }
+});
+
+await testAsync("config: an edited Cloud hook runs in API key mode with read-only Git metadata", async () => {
+  const here = process.cwd(), dir = realpathSync(mkdtempSync(join(tmpdir(), "jev-hook-readonly-")));
+  try {
+    process.chdir(dir);
+    execFileSync("git", ["init", "-q"]);
+    assert.equal((await runInit(["init", "--pre-commit", "--cloud-hook"])).code, 0);
+    writeFileSync("npx", '#!/bin/sh\n[ "$JEV_LINT_API_KEY_HOOK" = 1 ] && [ -z "$JEV_LINT_GOOGLE_CLOUD_PROJECT" ] && exit 1\nexit 7\n', { mode: 0o755 });
+    fs.chmodSync(".git", 0o555);
+    try {
+      const skip = spawnSync("git", ["hook", "run", "pre-commit"], {
+        env: { ...process.env, JEV_LINT_GOOGLE_CLOUD_PROJECT: "" },
+      });
+      assert.equal(skip.status, 0, skip.stderr.toString());
+      writeFileSync(".jev-lint/hooks/pre-commit", initialHook());
+      const run = spawnSync("git", ["hook", "run", "pre-commit"], {
+        env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, TYPESAFE_API_KEY: randomUUID(), JEV_LINT_GOOGLE_CLOUD_PROJECT: "lint-project" },
+      });
+      assert.equal(run.status, 1, run.stderr.toString());
+    } finally { fs.chmodSync(".git", 0o755); }
+  } finally { process.chdir(here); rmSync(dir, { recursive: true, force: true }); }
+});
+
+await testAsync("config: unrelated Git metadata cannot block Cloud revocation", async () => {
+  const here = process.cwd(), dir = mkdtempSync(join(tmpdir(), "jev-hook-marker-"));
+  try {
+    process.chdir(dir);
+    execFileSync("git", ["init", "-q"]);
+    assert.equal((await runInit(["init", "--pre-commit", "--cloud-hook"])).code, 0);
+    const grant = ".git/jev-lint-cloud-pre-commit";
+    mkdirSync(grant + ".run.backup");
+    writeFileSync(grant + ".run.123", "unrelated");
+    const result = await runInit(["init", "--pre-commit", "--force"]);
+    assert.equal(result.code, 0, result.log);
+    assert.equal(existsSync(grant), false);
+    assert.equal(readFileSync(grant + ".run.123", "utf8"), "unrelated");
+    assert.ok(existsSync(grant + ".run.backup"));
   } finally { process.chdir(here); rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -957,7 +1000,7 @@ await testAsync("config: competing hook updates cannot revoke a pending Cloud in
   } finally { process.chdir(here); rmSync(dir, { recursive: true, force: true }); }
 });
 
-await testAsync("config: a forced refresh leaves readers of the previous shim intact", async () => {
+await testAsync("config: forcing a hook refresh never replaces an existing shared launcher", async () => {
   const here = process.cwd(), dir = mkdtempSync(join(tmpdir(), "jev-hook-refresh-"));
   try {
     process.chdir(dir);
@@ -965,21 +1008,46 @@ await testAsync("config: a forced refresh leaves readers of the previous shim in
     const shim = ".git/hooks/pre-commit";
     const previous = hookShim().split("grant=")[0] + '[ -x "$hook" ] || exit 0\nexec "$hook" "$@"\n';
     writeFileSync(shim, previous, { mode: 0o755 });
-    linkSync(shim, "previous");
     assert.equal((await runInit(["init", "--pre-commit"])).code, 0);
+    assert.equal((await runInit(["init", "--pre-commit", "--force"])).code, 2);
+    assert.equal(readFileSync(shim, "utf8"), previous);
+    const enable = () => runInit(["init", "--pre-commit", "--cloud-hook", "--force"]);
+    const upgrade = await enable();
+    assert.equal(upgrade.code, 2);
+    assert.match(upgrade.log, /pre-commit/);
     assert.equal(readFileSync(shim, "utf8"), previous);
     assert.equal(readFileSync(".jev-lint/hooks/pre-commit", "utf8"), initialHook());
-    mkdirSync(".git/jev-lint-cloud-pre-commit");
-    const upgrade = await runInit(["init", "--pre-commit", "--cloud-hook", "--force"]);
-    assert.equal(upgrade.code, 2);
-    assert.equal(spawnSync("git", ["hook", "run", "pre-commit"]).status, 2);
-    rmSync(".git/jev-lint-cloud-pre-commit.lock");
-    rmSync(".git/jev-lint-cloud-pre-commit", { recursive: true });
-    const result = await runInit(["init", "--pre-commit", "--force"]);
-    assert.equal(result.code, 0, result.log);
-    assert.equal(readFileSync("previous", "utf8"), previous);
+    assert.equal(existsSync(".git/jev-lint-cloud-pre-commit"), false);
+    rmSync(shim);
+    assert.equal((await enable()).code, 0);
     assert.equal(readFileSync(shim, "utf8"), hookShim());
     assert.ok(statSync(shim).mode & 0o111);
+  } finally { process.chdir(here); rmSync(dir, { recursive: true, force: true }); }
+});
+
+await testAsync("config: a competing hook manager keeps its launcher during a forced install", async () => {
+  const here = process.cwd(), dir = mkdtempSync(join(tmpdir(), "jev-foreign-shim-"));
+  try {
+    process.chdir(dir);
+    execFileSync("git", ["init", "-q"]);
+    const shim = ".git/hooks/pre-commit";
+    const previous = hookShim().split("grant=")[0] + '[ -x "$hook" ] || exit 0\nexec "$hook" "$@"\n';
+    writeFileSync(shim, previous, { mode: 0o755 });
+    const read = fs.readFileSync;
+    let replaced = false;
+    const race = mock.method(fs, "readFileSync", (...args: Parameters<typeof read>) => {
+      const contents = read(...args);
+      if (args[0] === shim && !replaced) {
+        replaced = true;
+        writeFileSync(shim, "#!/bin/sh\nexit 7\n");
+      }
+      return contents;
+    });
+    try {
+      syncBuiltinESMExports();
+      await runInit(["init", "--pre-commit", "--cloud-hook", "--force"]);
+    } finally { race.mock.restore(); syncBuiltinESMExports(); }
+    assert.equal(spawnSync("git", ["hook", "run", "pre-commit"]).status, 7);
   } finally { process.chdir(here); rmSync(dir, { recursive: true, force: true }); }
 });
 

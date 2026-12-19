@@ -76,13 +76,6 @@ function installHookFile(path: string, contents: string | Buffer, mode: number, 
  * Both paths are asked of git rather than assumed (`.git/hooks` for the
  * shim, the working tree's root for the body), because a worktree's hooks
  * live in the main repository and `core.hooksPath` can move them anywhere.
- *
- * The body and the shim are overwritten independently, not as one
- * all-or-nothing write, because the most common case this command has to
- * handle is a fresh clone of a repository that already commits its body:
- * `.jev-lint/hooks/<name>` arrived with the clone, `<git hooks dir>/<name>`
- * did not, and refusing to act just because the body is "already there"
- * would leave the one thing `init` is for -- installing the shim -- undone.
  */
 export function cmdInitHook(opts: Options, out: Log, log: Log, which: "pre-commit" | "pre-push"): number {
   let hooksDir: string;
@@ -103,10 +96,8 @@ export function cmdInitHook(opts: Options, out: Log, log: Log, which: "pre-commi
   try {
     installHookFile(lock, `${process.pid}\n`, 0o600, false, log);
   } catch (error) {
-    if (!opts.force && !opts.cloudHook && !existsSync(lock) && !existsSync(grant)
-      && existsSync(join(hooksDir, which)) && !existsSync(join(root, ".jev-lint", "hooks", which))
-      && ["EACCES", "EPERM", "EROFS"].includes((error as NodeJS.ErrnoException).code ?? "")) {
-      return installHook(opts, out, log, which, paths);
+    if (!opts.cloudHook && ["EACCES", "EPERM", "EROFS"].includes((error as NodeJS.ErrnoException).code ?? "")) {
+      return installHook(opts, out, log, which, { ...paths, readOnly: true });
     }
     log(`could not lock ${which} at ${lock}: ${String(error).slice(0, 160)}`);
     return 2;
@@ -122,7 +113,7 @@ export function cmdInitHook(opts: Options, out: Log, log: Log, which: "pre-commi
 }
 
 function installHook(opts: Options, out: Log, log: Log, which: "pre-commit" | "pre-push",
-  { root, hooksDir, grant }: { root: string; hooksDir: string; grant: string }): number {
+  { root, hooksDir, grant, readOnly }: { root: string; hooksDir: string; grant: string; readOnly?: boolean }): number {
   const bodyDir = join(root, ".jev-lint", "hooks");
   const body = join(bodyDir, which);
   const shimPath = join(hooksDir, which);
@@ -139,10 +130,17 @@ function installHook(opts: Options, out: Log, log: Log, which: "pre-commit" | "p
   const legacy = installed !== undefined && isLegacyShim(installed);
   const shimIsOurs = installed === shim || legacy;
   const writeBody = !bodyExists || opts.force;
-  const writeShim = installed === undefined || (legacy && opts.force);
+  const writeShim = installed === undefined;
 
-  const repairOrdinaryBody = !bodyExists && !granted && !opts.cloudHook;
-  if (!opts.force && ((legacy && !repairOrdinaryBody) || (granted && !opts.cloudHook))) {
+  if (readOnly && (writeShim || granted || existsSync(`${grant}.lock`))) {
+    log(`cannot update ${which} with read-only Git metadata`);
+    return 2;
+  }
+  if (legacy && (opts.force || opts.cloudHook || granted)) {
+    log(`Stop older ${which} hooks and their reviews in all shared checkouts. Inspect and move ${shimPath} aside, then repeat init.`);
+    return 2;
+  }
+  if (!opts.force && granted && !opts.cloudHook) {
     log(`Review ${relBody} and repeat init with --force to refresh the hook and its local mode.`);
     return 2;
   }
@@ -152,14 +150,14 @@ function installHook(opts: Options, out: Log, log: Log, which: "pre-commit" | "p
     return 2;
   }
 
-  let upgradedShim = false;
   let restoreGrant: (() => void) | undefined;
   try {
     if (opts.cloudHook || granted) {
       const prefix = basename(grant) + ".run.";
-      const active = readdirSync(dirname(grant)).find(name => name.startsWith(prefix));
+      const active = readdirSync(dirname(grant), { withFileTypes: true }).find(entry =>
+        entry.isDirectory() && entry.name.startsWith(prefix) && /^[1-9]\d*$/.test(entry.name.slice(prefix.length)));
       if (active) {
-        log(`cannot update ${which} while the hook is running (${join(dirname(grant), active)})`);
+        log(`Cannot update ${which} while a hook is active. After an interruption, verify that the hook and its reviews have stopped before removing ${join(dirname(grant), active.name)}.`);
         return 2;
       }
     }
@@ -174,8 +172,7 @@ function installHook(opts: Options, out: Log, log: Log, which: "pre-commit" | "p
     }
     if (writeShim) {
       mkdirSync(hooksDir, { recursive: true });
-      installHookFile(shimPath, shim, 0o755, legacy, log);
-      upgradedShim = legacy;
+      installHookFile(shimPath, shim, 0o755, false, log);
     }
     if (opts.cloudHook) {
       if (granted && !lstatSync(grant).isFile()) throw new Error(`expected a regular file at ${grant}`);
@@ -189,7 +186,6 @@ function installHook(opts: Options, out: Log, log: Log, which: "pre-commit" | "p
     if (!opts.cloudHook && granted) rmSync(grant);
   } catch (err: unknown) {
     restoreGrant?.();
-    if (upgradedShim) throw err;
     log(`could not install ${which}: ${String(err).slice(0, 160)}`);
     return 2;
   }

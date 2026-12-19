@@ -309,7 +309,11 @@ exec "${process.execPath}" --experimental-strip-types hook.mjs "$@"
       const shim = `.git/hooks/${hook}`;
       const adcShim = readFileSync(shim, "utf8").replace(" JEV_LINT_GOOGLE_ACCESS_TOKEN", "");
       writeFileSync(shim, adcShim);
-      assert.equal((await cli(["init", `--${hook}`, "--force", "--json"])).code, 0);
+      const migrate = () => cli(["init", `--${hook}`, "--force", "--json"]);
+      assert.equal((await migrate()).code, 2);
+      assert.equal(readFileSync(shim, "utf8"), adcShim);
+      rmSync(shim);
+      assert.equal((await migrate()).code, 0);
       const command = hook === "pre-commit" ? "review --staged" : "commits '@{upstream}..HEAD'";
       writeFileSync(`.jev-lint/hooks/${hook}`, `#!/bin/sh\nnpx -y jev-lint ${command} --fail-on error || [ "$?" -eq 3 ]\n`);
       process.env.JEV_LINT_MODEL = cloudModel;
