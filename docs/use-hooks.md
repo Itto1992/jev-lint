@@ -56,6 +56,10 @@ install time. With that flag, `init` expects the generated Cloud hook. A
 mismatch stops installation with exit 2. Review local edits before using
 `--force` to regenerate the hook in the requested mode.
 
+If only the ordinary hook body is missing and this worktree has no
+Cloud permission, rerun `init` for that hook to restore the body while
+keeping the shared shim in place.
+
 Use `--force` to refresh an older installation or change modes. It
 regenerates the tracked hook and updates an unmodified jev-lint shim.
 After replacing a shared older shim, repeat the Cloud installation in

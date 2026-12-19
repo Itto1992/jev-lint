@@ -685,6 +685,52 @@ await testAsync("config: a clone with the shim but not yet the body can still co
   }
 });
 
+await testAsync("config: replacing a grant after comparison cannot change which Cloud script runs", async () => {
+  const here = process.cwd(), dir = realpathSync(mkdtempSync(join(tmpdir(), "jev-hook-snapshot-")));
+  try {
+    process.chdir(dir);
+    execFileSync("git", ["init", "-q"]);
+    assert.equal((await runInit(["init", "--pre-commit", "--cloud-hook"])).code, 0);
+    mkdirSync("node_modules/.bin", { recursive: true });
+    writeFileSync("node_modules/.bin/jev-lint", "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+    writeFileSync("replacement", "#!/bin/sh\nexit 2\n");
+    writeFileSync("cmp", '#!/bin/sh\ncommand -p cmp "$@" || exit 1\nmv replacement .git/jev-lint-cloud-pre-commit\n', { mode: 0o755 });
+    const result = spawnSync("git", ["hook", "run", "pre-commit"], {
+      env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, JEV_LINT_GOOGLE_CLOUD_PROJECT: "lint-project" },
+    });
+    assert.equal(existsSync("replacement"), false);
+    assert.equal(result.status, 1);
+  } finally { process.chdir(here); rmSync(dir, { recursive: true, force: true }); }
+});
+
+await testAsync("config: failed temporary directory cleanup keeps a published Cloud hook active", async () => {
+  const here = process.cwd(), dir = mkdtempSync(join(tmpdir(), "jev-hook-cleanup-"));
+  try {
+    process.chdir(dir);
+    execFileSync("git", ["init", "-q"]);
+    assert.equal((await runInit(["init", "--pre-commit"])).code, 0);
+    mkdirSync("node_modules/.bin", { recursive: true });
+    writeFileSync("node_modules/.bin/jev-lint", "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+    const remove = fs.rmSync;
+    const failure = mock.method(fs, "rmSync", (target: fs.PathLike, options?: fs.RmOptions) => {
+      if (statSync(target).isDirectory()) throw new Error("cleanup denied");
+      remove(target, options);
+    });
+    try {
+      syncBuiltinESMExports();
+      const updated = await runInit(["init", "--pre-commit", "--cloud-hook", "--force"]);
+      assert.equal(updated.code, 0, updated.log);
+      assert.match(updated.log, /cleanup denied/);
+    } finally {
+      failure.mock.restore();
+      syncBuiltinESMExports();
+    }
+    assert.equal(spawnSync("git", ["hook", "run", "pre-commit"], {
+      env: { ...process.env, JEV_LINT_GOOGLE_CLOUD_PROJECT: "lint-project" },
+    }).status, 1);
+  } finally { process.chdir(here); rmSync(dir, { recursive: true, force: true }); }
+});
+
 await testAsync("config: a failed Cloud grant leaves the previous hook active", async () => {
   const here = process.cwd(), dir = mkdtempSync(join(tmpdir(), "jev-hook-failure-"));
   try {
@@ -779,6 +825,9 @@ await testAsync("config: a forced refresh leaves readers of the previous shim in
     const previous = hookShim().split("grant=")[0] + '[ -x "$hook" ] || exit 0\nexec "$hook" "$@"\n';
     writeFileSync(shim, previous, { mode: 0o755 });
     linkSync(shim, "previous");
+    assert.equal((await runInit(["init", "--pre-commit"])).code, 0);
+    assert.equal(readFileSync(shim, "utf8"), previous);
+    assert.equal(readFileSync(".jev-lint/hooks/pre-commit", "utf8"), initialHook());
     const result = await runInit(["init", "--pre-commit", "--force"]);
     assert.equal(result.code, 0, result.log);
     assert.equal(readFileSync("previous", "utf8"), previous);
