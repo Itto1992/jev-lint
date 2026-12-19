@@ -35,6 +35,13 @@ mode. Repositories sharing a hooks directory and linked worktrees keep
 separate permissions. Reinstalling a hook without `--cloud-hook` and with
 `--force` revokes its permission in the current worktree.
 
+While a Cloud hook checks its approved script and runs the review, it
+keeps a directory named `jev-lint-cloud-<name>.run.<pid>` beside the
+approval file. An update or revocation for that hook exits with code 2.
+Retry the command after the review finishes. If a hook was interrupted,
+check that the hook and its review processes have stopped before removing
+the empty directory reported by `init`.
+
 Each hook update holds a worktree-local lock. A competing install or a
 hook invoked during the update exits with code 2. If replacing the hook
 fails, the installer restores the previous Cloud permission. An interruption
@@ -58,7 +65,8 @@ mismatch stops installation with exit 2. Review local edits before using
 
 If only the ordinary hook body is missing and this worktree has no
 Cloud permission, rerun `init` for that hook to restore the body while
-keeping the shared shim in place.
+keeping the shared shim in place. This repair only needs write access
+to the working tree.
 
 Use `--force` to refresh an older installation or change modes. It
 regenerates the tracked hook and updates an unmodified jev-lint shim.

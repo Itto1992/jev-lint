@@ -570,11 +570,26 @@ export function cloudGrant(hook: string): string {
 const findGrant = `grant=$(git rev-parse --git-path "${cloudGrant('${hook##*/}')}" 2>/dev/null) || grant=`;
 const requireStableHook = 'if [ -n "$grant" ] && [ -e "$grant.lock" ]; then echo "jev-lint: hook update in progress or interrupted ($grant.lock)" >&2; exit 2; fi';
 const runGrantByPath = `if [ -f "$grant" ] && cmp -s "$grant" "$hook"; then unset JEV_LINT_API_KEY_HOOK; JEV_LINT_CLOUD_HOOK=1 exec sh "$grant" "$@"; fi`;
-const runApprovedHook = [
+const runSnapshot = [
   'if [ -f "$grant" ] && approved=$(cat "$grant" && printf .) && printf %s "${approved%.}" | cmp -s - "$hook"; then',
   requireStableHook + ";",
   'unset JEV_LINT_API_KEY_HOOK;',
   'JEV_LINT_CLOUD_HOOK=1 exec sh -c "${approved%.}" "$hook" "$@"; fi;',
+  requireStableHook,
+].join(" ");
+
+const runApprovedHook = [
+  'if [ -f "$grant" ]; then',
+  'active="$grant.run.$$";',
+  'mkdir "$active" || exit 2;',
+  `trap 'rmdir "$active"' 0;`,
+  requireStableHook + ";",
+  'approved=$(cat "$grant" && printf .) || exit 2;',
+  'if printf %s "${approved%.}" | cmp -s - "$hook"; then',
+  requireStableHook + ";",
+  'unset JEV_LINT_API_KEY_HOOK;',
+  'JEV_LINT_CLOUD_HOOK=1 sh -c "${approved%.}" "$hook" "$@"; exit $?; fi;',
+  'rmdir "$active" || exit 2; trap - 0; fi;',
   requireStableHook,
 ].join(" ");
 
@@ -606,7 +621,8 @@ fi
 }
 
 export function isLegacyShim(installed: string): boolean {
-  return installed === worktreeShim(apiKeyHookEnvironment, runGrantByPath)
+  return installed === worktreeShim(apiKeyHookEnvironment, runSnapshot)
+    || installed === worktreeShim(apiKeyHookEnvironment, runGrantByPath)
     || installed === worktreeShim(apiKeyHookEnvironment, runGrantByPath, false)
     || installed === legacyWorktreeShim(apiKeyHookEnvironment)
     || ["", "export JEV_LINT_CLOUD_HOOK=1\n", apiKeyHookEnvironment + "\n"].some(setup => installed === shimWith(setup));
