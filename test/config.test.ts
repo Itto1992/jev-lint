@@ -1105,9 +1105,9 @@ await testAsync("config: a custom ordinary launcher isolates restored bodies fro
     const command = installed.out.split("\n").find(line => line.includes("/.jev-lint/hooks/") && line.startsWith("  "));
     assert.ok(command);
     writeFileSync(path, `#!/bin/sh\n${command}\ntrue\n`);
-    writeFileSync(".jev-lint/hooks/pre-commit", '#!/bin/sh\n[ -z "$JEV_LINT_GOOGLE_CLOUD_PROJECT$JEV_LINT_CLOUD_HOOK" ] || exit 7\nexit 1\n');
+    writeFileSync(".jev-lint/hooks/pre-commit", '#!/bin/sh\n[ -z "$JEV_LINT_GOOGLE_CLOUD_PROJECT$JEV_LINT_GOOGLE_ACCESS_TOKEN$JEV_LINT_CLOUD_HOOK" ] || exit 7\nexit 1\n');
     const run = spawnSync("git", ["hook", "run", "pre-commit"], {
-      env: { ...process.env, JEV_LINT_GOOGLE_CLOUD_PROJECT: "lint-project", JEV_LINT_CLOUD_HOOK: "1" },
+      env: { ...process.env, JEV_LINT_GOOGLE_CLOUD_PROJECT: "lint-project", JEV_LINT_GOOGLE_ACCESS_TOKEN: randomUUID(), JEV_LINT_CLOUD_HOOK: "1" },
     });
     assert.equal(run.status, 1);
   } finally { process.chdir(here); rmSync(dir, { recursive: true, force: true }); }

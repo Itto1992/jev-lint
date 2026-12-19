@@ -560,7 +560,7 @@ export function applyConfig(
   }
 }
 
-const apiKeyHookEnvironment = `unset JEV_LINT_GOOGLE_CLOUD_PROJECT
+const apiKeyHookEnvironment = `unset JEV_LINT_GOOGLE_CLOUD_PROJECT JEV_LINT_GOOGLE_ACCESS_TOKEN
 export JEV_LINT_API_KEY_HOOK=1`;
 
 export function cloudGrant(hook: string): string {
