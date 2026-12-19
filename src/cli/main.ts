@@ -115,11 +115,11 @@ export async function main(argv: string[], deps: Deps = {}): Promise<number> {
     ledgerMigration: command === "ledger" && opts.paths[0] === "migrate",
     precommit: opts.staged && directHook,
     run: command === "run",
-    hook: directHook || command === "run" || (hook === "marked" && command === "check") ? hook : null,
+    hook: directHook || command === "run" || command === "check" ? hook : null,
   });
   if (context === undefined) {
     if (hook === "ambiguous") {
-      log("jev-lint: cannot distinguish a Git alias from a hook. Pass --model for a manual Cloud review or --cloud-hook to enable Cloud in a hook.");
+      log("jev-lint: cannot distinguish a Git alias from a hook. Pass --model to select Cloud explicitly. Git review hooks can use --cloud-hook.");
       return 3;
     }
     log(hook === "cloud" ? "jev-lint: skipping the Google Cloud hook because no Cloud model was selected"

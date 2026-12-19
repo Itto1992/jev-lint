@@ -100,7 +100,7 @@ export function cmdInitHook(opts: Options, out: Log, log: Log, which: "pre-commi
   }
   const lock = `${grant}.lock`;
   try {
-    writeFileSync(lock, `${process.pid}\n`, { mode: 0o600, flag: "wx" });
+    installHookFile(lock, `${process.pid}\n`, 0o600, false, log);
   } catch (error) {
     log(`could not lock ${which} at ${lock}: ${String(error).slice(0, 160)}`);
     return 2;
@@ -146,6 +146,7 @@ function installHook(opts: Options, out: Log, log: Log, which: "pre-commit" | "p
     return 2;
   }
 
+  let upgradedShim = false;
   let restoreGrant: (() => void) | undefined;
   try {
     const generate = which === "pre-commit" ? initialHook : initialPushHook;
@@ -160,6 +161,7 @@ function installHook(opts: Options, out: Log, log: Log, which: "pre-commit" | "p
     if (writeShim) {
       mkdirSync(hooksDir, { recursive: true });
       installHookFile(shimPath, shim, 0o755, legacy, log);
+      upgradedShim = legacy;
     }
     if (opts.cloudHook) {
       if (granted && !lstatSync(grant).isFile()) throw new Error(`expected a regular file at ${grant}`);
@@ -173,6 +175,7 @@ function installHook(opts: Options, out: Log, log: Log, which: "pre-commit" | "p
     if (!opts.cloudHook && granted) rmSync(grant);
   } catch (err: unknown) {
     restoreGrant?.();
+    if (upgradedShim) throw err;
     log(`could not install ${which}: ${String(err).slice(0, 160)}`);
     return 2;
   }

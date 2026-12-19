@@ -260,9 +260,9 @@ including file rules. For Cloud review, omit that variable and add
 and `run` with a commit or change rule, for example
 `jev-lint run git/diff-follows-instructions --staged --cloud-hook`.
 
-Git sets `GIT_PREFIX` for both hooks and shell aliases. When a command
-could be either and the selected Cloud model is implicit, jev-lint exits
-3 before sending. For a manual run through a Git alias, pass
+Git sets `GIT_PREFIX` for both hooks and shell aliases. If `run`, `check`,
+`review` or `commits` could be either and the selected Cloud model is
+implicit, jev-lint exits 3 before sending. For a manual Git alias, pass
 `--model google-cloud:gemini-decision-2` explicitly.
 
 ```yaml

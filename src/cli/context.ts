@@ -107,9 +107,9 @@ export function resolveContext(opts: Options, rest: string[], log: Log, { ledger
   if (run && hook !== null) {
     const selected = selectForRun("run", opts, config, argPaths, log, baseDir, configPath !== null);
     if (!selected) return null;
-    if (selected.command !== "commits") {
-      if (opts.cloudHook) { log("run --cloud-hook requires a Git rule"); return null; }
-      if (hook === "ambiguous") hook = null;
+    if (selected.command !== "commits" && opts.cloudHook) {
+      log("run --cloud-hook requires a Git rule");
+      return null;
     }
     runSelection = selected;
   }

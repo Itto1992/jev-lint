@@ -572,8 +572,10 @@ const requireStableHook = 'if [ -n "$grant" ] && [ -e "$grant.lock" ]; then echo
 const runGrantByPath = `if [ -f "$grant" ] && cmp -s "$grant" "$hook"; then unset JEV_LINT_API_KEY_HOOK; JEV_LINT_CLOUD_HOOK=1 exec sh "$grant" "$@"; fi`;
 const runApprovedHook = [
   'if [ -f "$grant" ] && approved=$(cat "$grant" && printf .) && printf %s "${approved%.}" | cmp -s - "$hook"; then',
+  requireStableHook + ";",
   'unset JEV_LINT_API_KEY_HOOK;',
-  'JEV_LINT_CLOUD_HOOK=1 exec sh -c "${approved%.}" "$hook" "$@"; fi',
+  'JEV_LINT_CLOUD_HOOK=1 exec sh -c "${approved%.}" "$hook" "$@"; fi;',
+  requireStableHook,
 ].join(" ");
 
 export function customCloudHook(name: string): string {

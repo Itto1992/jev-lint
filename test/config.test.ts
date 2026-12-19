@@ -700,6 +700,11 @@ await testAsync("config: replacing a grant after comparison cannot change which 
     });
     assert.equal(existsSync("replacement"), false);
     assert.equal(result.status, 1);
+    writeFileSync("cmp", "#!/bin/sh\ntouch .git/jev-lint-cloud-pre-commit.lock\nexit 1\n");
+    const updating = spawnSync("git", ["hook", "run", "pre-commit"], {
+      env: { ...process.env, PATH: `${dir}:${process.env.PATH}` },
+    });
+    assert.equal(updating.status, 2);
   } finally { process.chdir(here); rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -790,6 +795,29 @@ await testAsync("config: a failed Cloud body replacement keeps the previous appr
   } finally { process.chdir(here); rmSync(dir, { recursive: true, force: true }); }
 });
 
+await testAsync("config: a failed PID write does not lock out subsequent installations", async () => {
+  const here = process.cwd(), dir = mkdtempSync(join(tmpdir(), "jev-pid-write-"));
+  try {
+    process.chdir(dir);
+    execFileSync("git", ["init", "-q"]);
+    const write = fs.writeFileSync;
+    const failure = mock.method(fs, "writeFileSync", (...args: Parameters<typeof write>) => {
+      write(...args);
+      throw new Error("PID write failed");
+    });
+    try {
+      syncBuiltinESMExports();
+      const result = await runInit(["init", "--pre-commit"]);
+      assert.equal(result.code, 2);
+      assert.match(result.log, /PID write failed/);
+    } finally {
+      failure.mock.restore();
+      syncBuiltinESMExports();
+    }
+    assert.equal((await runInit(["init", "--pre-commit"])).code, 0);
+  } finally { process.chdir(here); rmSync(dir, { recursive: true, force: true }); }
+});
+
 await testAsync("config: competing hook updates cannot revoke a pending Cloud installation", async () => {
   const here = process.cwd(), dir = mkdtempSync(join(tmpdir(), "jev-hook-overlap-"));
   try {
@@ -828,6 +856,12 @@ await testAsync("config: a forced refresh leaves readers of the previous shim in
     assert.equal((await runInit(["init", "--pre-commit"])).code, 0);
     assert.equal(readFileSync(shim, "utf8"), previous);
     assert.equal(readFileSync(".jev-lint/hooks/pre-commit", "utf8"), initialHook());
+    mkdirSync(".git/jev-lint-cloud-pre-commit");
+    const upgrade = await runInit(["init", "--pre-commit", "--cloud-hook", "--force"]);
+    assert.equal(upgrade.code, 2);
+    assert.equal(spawnSync("git", ["hook", "run", "pre-commit"]).status, 2);
+    rmSync(".git/jev-lint-cloud-pre-commit.lock");
+    rmSync(".git/jev-lint-cloud-pre-commit", { recursive: true });
     const result = await runInit(["init", "--pre-commit", "--force"]);
     assert.equal(result.code, 0, result.log);
     assert.equal(readFileSync("previous", "utf8"), previous);
