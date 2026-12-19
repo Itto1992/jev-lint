@@ -11,6 +11,7 @@ import { DEFAULT_CACHE_PATH, OLD_CACHE_PATH } from "../cache.ts";
 import { CLOUD_ACCESS_TOKEN_ENV, isCloudModel } from "../google-cloud.ts";
 import { applyConfig, findConfig, loadConfig, precommitRules, resolveModelSelection, type Config, type LoadedConfig, type ModelSelection } from "../config.ts";
 import type { Log, Options } from "./args.ts";
+import { selectForRun, type Selection } from "./select.ts";
 import { createModelClient, modelCachePath, modelSpec, type ModelSpec } from "../model.ts";
 import { FREE_DECIDER, OPENROUTER_JEV } from "../openrouter.ts";
 import { API_KEY_VARS, fromEnv, type AskClient, type JevOptions } from "../jev.ts";
@@ -44,6 +45,7 @@ export interface Context {
   /** The positionals as typed, before the config's `paths:` fill `opts.paths`. */
   argPaths: string[];
   cachePath: string | null;
+  runSelection?: Selection;
 }
 
 type HookMode = "marked" | "ambiguous" | "cloud" | null;
@@ -55,16 +57,16 @@ export function gitHookMode(opts: Options): HookMode {
   return process.env.GIT_PREFIX === undefined ? null : "ambiguous";
 }
 
-export function skipHookForModel(mode: HookMode, opts: Options): boolean {
+function skipHookForModel(mode: HookMode, opts: Options): boolean {
   if (mode === null) return false;
   return isCloudModel(opts.model) ? mode !== "cloud" : opts.cloudHook;
 }
 
-export function resolveContext(opts: Options, rest: string[], log: Log, { ledgerMigration = false, precommit = false, hook = null }: {
-  ledgerMigration?: boolean; precommit?: boolean; hook?: HookMode;
+export function resolveContext(opts: Options, rest: string[], log: Log, { ledgerMigration = false, precommit = false, hook = null, run = false }: {
+  ledgerMigration?: boolean; precommit?: boolean; hook?: HookMode; run?: boolean;
 } = {}): Context | null | undefined {
   const skipCloudHook = (loaded?: LoadedConfig) => {
-    if (hook === null || !opts.cloudHook) return false;
+    if (run || hook === null || !opts.cloudHook) return false;
     const { model, source } = resolveModelSelection(opts.model, loaded?.config);
     if (loaded?.errors.length !== 0 && source !== "option" && source !== "config") return false;
     return !isCloudModel(model);
@@ -100,6 +102,17 @@ export function resolveContext(opts: Options, rest: string[], log: Log, { ledger
   if (configErrors.length > 0) return null;
   for (const w of configWarnings) log(`config warning: ${w}`);
   applyConfig(opts, config, explicit);
+  const baseDir = configPath ? dirname(resolve(configPath)) : process.cwd();
+  let runSelection: Selection | undefined;
+  if (run && hook !== null) {
+    const selected = selectForRun("run", opts, config, argPaths, log, baseDir, configPath !== null);
+    if (!selected) return null;
+    if (selected.command !== "commits") {
+      if (opts.cloudHook) { log("run --cloud-hook requires a Git rule"); return null; }
+      if (hook === "ambiguous") hook = null;
+    }
+    runSelection = selected;
+  }
   if (skipHookForModel(hook, opts)) return undefined;
   if (precommit && config.hooks?.precommit) {
     Object.assign(opts, { ruleSettings: precommitRules(config) });
@@ -109,7 +122,6 @@ export function resolveContext(opts: Options, rest: string[], log: Log, { ledger
   if (envCache && !explicit.has("--cache") && !explicit.has("-c")) opts.cache = envCache;
   if (configPath && !opts.quiet) log(`using ${configPath}`);
 
-  const baseDir = configPath ? dirname(resolve(configPath)) : process.cwd();
   if (ledgerMigration) return { config, configPath, baseDir, argPaths, cachePath: null };
   // The cache moved in 0.5. The old file is not read -- its keys are of
   // another schema anyway -- and it is named so it does not sit there as a
@@ -123,7 +135,7 @@ export function resolveContext(opts: Options, rest: string[], log: Log, { ledger
     cachePath = modelCachePath(opts.cache === "none" ? null : resolve(baseDir, opts.cache), opts.model);
   } catch (error) { log(`model error: ${(error as Error).message}`); return null; }
   if (cachePath) cachePath = migrateCacheSetting(cachePath, opts.dryRun, log);
-  return { config, configPath, baseDir, argPaths, cachePath };
+  return { config, configPath, baseDir, argPaths, cachePath, runSelection };
 }
 
 /** Docs and introspection have their own inputs, but use the project's model selection. */

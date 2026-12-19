@@ -37,6 +37,12 @@ mode. Repositories sharing a hooks directory and linked worktrees keep
 separate permissions. Reinstalling a hook without `--cloud-hook` and with
 `--force` revokes its permission in the current worktree.
 
+Each hook update holds a worktree-local lock. A competing install or a
+hook invoked during the update exits with code 2. If an interrupted
+install leaves a lock, check that the process ID in the reported file
+has stopped, remove that lock and repeat the intended `init` command
+with `--force` before committing or pushing.
+
 Both paths are asked of git (`git rev-parse --git-path hooks`, `git
 rev-parse --show-toplevel`) rather than assumed to be `.git/hooks` and the
 current directory, so a worktree's hooks land in the main repository and
@@ -245,8 +251,9 @@ report.
 
 For husky, lefthook or another hook manager, install jev-lint locally
 and run the CLI directly. Set `JEV_LINT_API_KEY_HOOK=1` in the hook to
-use API keys and skip Cloud models. For Cloud review, omit that variable
-and add `--cloud-hook` to each command. This applies to `review`, `commits`
+use API keys and skip Cloud models for `check`, `run`, `review` and `commits`,
+including file rules. For Cloud review, omit that variable and add
+`--cloud-hook` to each command. This flag applies to `review`, `commits`
 and `run` with a commit or change rule, for example
 `jev-lint run git/diff-follows-instructions --staged --cloud-hook`.
 

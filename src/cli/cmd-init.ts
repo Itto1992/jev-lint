@@ -95,6 +95,22 @@ export function cmdInitHook(opts: Options, out: Log, log: Log, which: "pre-commi
     log(`not inside a git repository, so there is nowhere to put a ${which} hook`);
     return 2;
   }
+  const lock = `${grant}.lock`;
+  try {
+    writeFileSync(lock, `${process.pid}\n`, { mode: 0o600, flag: "wx" });
+  } catch (error) {
+    log(`could not lock ${which} at ${lock}: ${String(error).slice(0, 160)}`);
+    return 2;
+  }
+  try {
+    return installHook(opts, out, log, which, { root, hooksDir, grant });
+  } finally {
+    rmSync(lock, { force: true });
+  }
+}
+
+function installHook(opts: Options, out: Log, log: Log, which: "pre-commit" | "pre-push",
+  { root, hooksDir, grant }: { root: string; hooksDir: string; grant: string }): number {
   const bodyDir = join(root, ".jev-lint", "hooks");
   const body = join(bodyDir, which);
   const shimPath = join(hooksDir, which);
@@ -125,10 +141,8 @@ export function cmdInitHook(opts: Options, out: Log, log: Log, which: "pre-commi
 
   try {
     const generate = which === "pre-commit" ? initialHook : initialPushHook;
-    if (writeBody) {
-      mkdirSync(bodyDir, { recursive: true });
-      installHookFile(body, generate(opts.cloudHook), 0o755, bodyExists);
-    } else {
+    if (writeBody) mkdirSync(bodyDir, { recursive: true });
+    else {
       const tracked = readFileSync(body, "utf8");
       if (opts.cloudHook ? tracked !== generate(true) : tracked.includes("--cloud-hook")) {
         log(`${relBody} does not match the requested --cloud-hook setting. Review the file and repeat init with the matching mode or --force to replace it.`);
@@ -140,6 +154,13 @@ export function cmdInitHook(opts: Options, out: Log, log: Log, which: "pre-commi
       installHookFile(shimPath, shim, 0o755, legacy);
     }
     if (opts.cloudHook) installHookFile(grant, generate(true), 0o600, granted);
+    if (writeBody) {
+      try { installHookFile(body, generate(opts.cloudHook), 0o755, bodyExists); }
+      catch (error) {
+        if (opts.cloudHook && !granted) rmSync(grant, { force: true });
+        throw error;
+      }
+    }
     if (!opts.cloudHook && granted) rmSync(grant);
   } catch (err: unknown) {
     log(`could not install ${which}: ${String(err).slice(0, 160)}`);
