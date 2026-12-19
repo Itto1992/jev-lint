@@ -56,14 +56,17 @@ export function cmdInit(opts: Options, out: Log, log: Log): number {
   return 0;
 }
 
-function installHookFile(path: string, contents: string | Buffer, mode: number, replace: boolean) {
+function installHookFile(path: string, contents: string | Buffer, mode: number, replace: boolean, log: Log) {
   const dir = mkdtempSync(join(dirname(path), ".jev-lint-"));
   const temp = join(dir, "hook");
   try {
     writeFileSync(temp, contents, { mode, flag: "wx" });
     if (replace) renameSync(temp, path);
     else linkSync(temp, path);
-  } finally { rmSync(dir, { recursive: true, force: true }); }
+  } finally {
+    try { rmSync(dir, { recursive: true, force: true }); }
+    catch (error) { log(`could not remove temporary directory ${dir}: ${String(error).slice(0, 160)}`); }
+  }
 }
 
 /**
@@ -97,7 +100,7 @@ export function cmdInitHook(opts: Options, out: Log, log: Log, which: "pre-commi
   }
   const lock = `${grant}.lock`;
   try {
-    writeFileSync(lock, `${process.pid}\n`, { mode: 0o600, flag: "wx" });
+    installHookFile(lock, `${process.pid}\n`, 0o600, false, log);
   } catch (error) {
     log(`could not lock ${which} at ${lock}: ${String(error).slice(0, 160)}`);
     return 2;
@@ -132,7 +135,8 @@ function installHook(opts: Options, out: Log, log: Log, which: "pre-commit" | "p
   const writeBody = !bodyExists || opts.force;
   const writeShim = installed === undefined || (legacy && opts.force);
 
-  if (!opts.force && (legacy || (granted && !opts.cloudHook && installed === shim))) {
+  const repairOrdinaryBody = !bodyExists && !granted && !opts.cloudHook;
+  if (!opts.force && !repairOrdinaryBody && (legacy || (granted && !opts.cloudHook && installed === shim))) {
     log(`Review ${relBody} and repeat init with --force to refresh the hook and its local mode.`);
     return 2;
   }
@@ -142,6 +146,7 @@ function installHook(opts: Options, out: Log, log: Log, which: "pre-commit" | "p
     return 2;
   }
 
+  let upgradedShim = false;
   let restoreGrant: (() => void) | undefined;
   try {
     const generate = which === "pre-commit" ? initialHook : initialPushHook;
@@ -155,20 +160,22 @@ function installHook(opts: Options, out: Log, log: Log, which: "pre-commit" | "p
     }
     if (writeShim) {
       mkdirSync(hooksDir, { recursive: true });
-      installHookFile(shimPath, shim, 0o755, legacy);
+      installHookFile(shimPath, shim, 0o755, legacy, log);
+      upgradedShim = legacy;
     }
     if (opts.cloudHook) {
       if (granted && !lstatSync(grant).isFile()) throw new Error(`expected a regular file at ${grant}`);
       const previous = granted ? readFileSync(grant) : null;
-      installHookFile(grant, generate(true), 0o600, granted);
+      installHookFile(grant, generate(true), 0o600, granted, log);
       restoreGrant = previous === null
         ? () => rmSync(grant, { force: true })
-        : () => installHookFile(grant, previous, 0o600, true);
+        : () => installHookFile(grant, previous, 0o600, true, log);
     }
-    if (writeBody) installHookFile(body, generate(opts.cloudHook), 0o755, bodyExists);
+    if (writeBody) installHookFile(body, generate(opts.cloudHook), 0o755, bodyExists, log);
     if (!opts.cloudHook && granted) rmSync(grant);
   } catch (err: unknown) {
     restoreGrant?.();
+    if (upgradedShim) throw err;
     log(`could not install ${which}: ${String(err).slice(0, 160)}`);
     return 2;
   }

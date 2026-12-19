@@ -58,6 +58,10 @@ install time. With that flag, `init` expects the generated Cloud hook. A
 mismatch stops installation with exit 2. Review local edits before using
 `--force` to regenerate the hook in the requested mode.
 
+If only the ordinary hook body is missing and this worktree has no
+Cloud permission, rerun `init` for that hook to restore the body while
+keeping the shared shim in place.
+
 Use `--force` to refresh an older installation or change modes. It
 regenerates the tracked hook and updates an unmodified jev-lint shim.
 After replacing a shared older shim, repeat the Cloud installation in
@@ -258,9 +262,9 @@ including file rules. For Cloud review, omit that variable and add
 and `run` with a commit or change rule, for example
 `jev-lint run git/diff-follows-instructions --staged --cloud-hook`.
 
-Git sets `GIT_PREFIX` for both hooks and shell aliases. When a command
-could be either and the selected Cloud model is implicit, jev-lint exits
-3 before sending. For a manual run through a Git alias, pass
+Git sets `GIT_PREFIX` for both hooks and shell aliases. If `run`, `check`,
+`review` or `commits` could be either and the selected Cloud model is
+implicit, jev-lint exits 3 before sending. For a manual Git alias, pass
 `--model google-cloud:gemini-decision-2` explicitly.
 
 ```yaml

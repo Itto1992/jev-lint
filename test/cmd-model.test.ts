@@ -204,6 +204,26 @@ await testAsync("cmd-model: third-party Git hooks require Cloud opt-in even with
   });
 });
 
+await testAsync("cmd-model: Git file runs require explicit Cloud selection when the hook is unmarked", async () => {
+  await project(async () => {
+    stubAdc();
+    hookProject();
+    writeFileSync(".jev-lint.yaml", `model: ${cloudModel}\nrules: { typescript/fn-name-promises: on }\n`);
+    for (const command of ["run typescript/fn-name-promises src", "check src"]) {
+      const invoke = (flags: string) => {
+        writeFileSync("sent", "");
+        return spawnSync("git", ["-c", `alias.lint=!"${process.execPath}" --experimental-strip-types hook.mjs ${command} ${flags}`, "lint"], { encoding: "utf8" });
+      };
+      const ambiguous = invoke("");
+      assert.equal(readFileSync("sent", "utf8"), "");
+      assert.equal(ambiguous.status, 3);
+      assert.match(ambiguous.stderr, /--model/);
+      invoke("--model " + cloudModel);
+      assert.match(readFileSync("sent", "utf8"), /aiplatform\.googleapis\.com/);
+    }
+  });
+});
+
 await testAsync("cmd-model: API key hooks skip Cloud file rules before credentials or transport", async () => {
   await project(async () => {
     stubAdc();
@@ -230,7 +250,7 @@ await testAsync("cmd-model: Git rule hooks skip Cloud before project validation 
     const gitRule = ["run", "git/diff-follows-instructions", "--staged"];
     assert.equal(invoke(gitRule, "1").status, 0);
     assert.equal(invoke(gitRule, "").status, 3);
-    const file = invoke(cloudArgs, "");
+    const file = invoke([...cloudArgs, "--model", cloudModel], "");
     assert.equal(file.status, 2);
     assert.match(file.stderr, /JEV_LINT_GOOGLE_CLOUD_PROJECT/);
     assert.equal(existsSync("sent"), false);

@@ -569,7 +569,14 @@ export function cloudGrant(hook: string): string {
 
 const findGrant = `grant=$(git rev-parse --git-path "${cloudGrant('${hook##*/}')}" 2>/dev/null) || grant=`;
 const requireStableHook = 'if [ -n "$grant" ] && [ -e "$grant.lock" ]; then echo "jev-lint: hook update in progress or interrupted ($grant.lock)" >&2; exit 2; fi';
-const runApprovedHook = `if [ -f "$grant" ] && cmp -s "$grant" "$hook"; then unset JEV_LINT_API_KEY_HOOK; JEV_LINT_CLOUD_HOOK=1 exec sh "$grant" "$@"; fi`;
+const runGrantByPath = `if [ -f "$grant" ] && cmp -s "$grant" "$hook"; then unset JEV_LINT_API_KEY_HOOK; JEV_LINT_CLOUD_HOOK=1 exec sh "$grant" "$@"; fi`;
+const runApprovedHook = [
+  'if [ -f "$grant" ] && approved=$(cat "$grant" && printf .) && printf %s "${approved%.}" | cmp -s - "$hook"; then',
+  requireStableHook + ";",
+  'unset JEV_LINT_API_KEY_HOOK;',
+  'JEV_LINT_CLOUD_HOOK=1 exec sh -c "${approved%.}" "$hook" "$@"; fi;',
+  requireStableHook,
+].join(" ");
 
 export function customCloudHook(name: string): string {
   return `(hook="$(git rev-parse --show-toplevel)"/.jev-lint/hooks/${name}; ${findGrant}; ${requireStableHook}; [ -x "$hook" ] || exit 0; ${runApprovedHook})`;
@@ -579,9 +586,9 @@ export function hookShim(): string {
   return worktreeShim(apiKeyHookEnvironment);
 }
 
-function worktreeShim(environment: string, checkUpdate = true): string {
+function worktreeShim(environment: string, launch = runApprovedHook, checkUpdate = true): string {
   const preflight = checkUpdate ? `${findGrant}\n${requireStableHook}\n` : "";
-  return shimWith(`${checkUpdate ? "" : findGrant + "\n"}${runApprovedHook}
+  return shimWith(`${checkUpdate ? "" : findGrant + "\n"}${launch}
 unset JEV_LINT_CLOUD_HOOK
 ${environment}
 `, preflight);
@@ -601,10 +608,10 @@ fi
 export function isLegacyShim(installed: string): boolean {
   const adcEnvironment = "unset JEV_LINT_GOOGLE_CLOUD_PROJECT\nexport JEV_LINT_API_KEY_HOOK=1";
   return installed === worktreeShim(adcEnvironment)
-    || installed === worktreeShim(adcEnvironment, false)
-    || installed === worktreeShim(apiKeyHookEnvironment, false)
-    || installed === legacyWorktreeShim(adcEnvironment)
-    || installed === legacyWorktreeShim(apiKeyHookEnvironment)
+    || [adcEnvironment, apiKeyHookEnvironment].some(environment =>
+      installed === worktreeShim(environment, runGrantByPath)
+      || installed === worktreeShim(environment, runGrantByPath, false)
+      || installed === legacyWorktreeShim(environment))
     || ["", "export JEV_LINT_CLOUD_HOOK=1\n", apiKeyHookEnvironment + "\n", adcEnvironment + "\n"]
       .some(setup => installed === shimWith(setup));
 }
