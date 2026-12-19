@@ -570,20 +570,23 @@ export function cloudGrant(hook: string): string {
 const findGrant = `grant=$(git rev-parse --git-path "${cloudGrant('${hook##*/}')}" 2>/dev/null) || grant=`;
 const requireStableHook = 'if [ -n "$grant" ] && [ -e "$grant.lock" ]; then echo "jev-lint: hook update in progress or interrupted ($grant.lock)" >&2; exit 2; fi';
 const hasUpstream = "git rev-parse --abbrev-ref '@{upstream}' >/dev/null 2>&1";
-const runApprovedHook = [
+const trackHook = [
   'active=;',
-  'if [ -n "$grant" ] && [ -w "${grant%/*}" ]; then',
+  'if [ -n "$grant" ] && [ -w "${grant%/*}" ] && mkdir "$grant.run.$$" 2>/dev/null; then',
   'active="$grant.run.$$";',
-  'mkdir "$active" || exit 2;',
-  `trap 'rmdir "$active"' 0;`,
-  requireStableHook + "; fi;",
+  `trap 'rmdir "$active"' 0; fi;`,
+  requireStableHook,
+].join(" ");
+
+const runApprovedHook = [
+  `if [ "\${hook##*/}" = pre-push ] && [ -f "$grant" ] && ! ${hasUpstream} && cmp -s "$grant" "$hook"; then exit 0; fi;`,
+  trackHook + ";",
   'if [ -f "$grant" ]; then',
   'approved=$(cat "$grant" && printf .) || exit 2;',
   'if printf %s "${approved%.}" | cmp -s - "$hook"; then',
   requireStableHook + ";",
   'if [ -z "$active" ]; then [ -n "$JEV_LINT_GOOGLE_CLOUD_PROJECT" ] || exit 0;',
-  `if [ "\${hook##*/}" = pre-push ] && ! ${hasUpstream}; then exit 0; fi;`,
-  'echo "jev-lint: Cloud review requires writable Git metadata ($grant)" >&2; exit 2; fi;',
+  'echo "jev-lint: cannot register an active Cloud review ($grant)" >&2; exit 2; fi;',
   'unset JEV_LINT_API_KEY_HOOK;',
   'JEV_LINT_CLOUD_HOOK=1 sh -c "${approved%.}" "$hook" "$@"; exit $?; fi; fi;',
   requireStableHook,
@@ -592,7 +595,7 @@ const runApprovedHook = [
 export function customHookCommand(name: string, cloud: boolean): string {
   const run = cloud
     ? `if [ -f "$grant" ]; then ${runApprovedHook}; fi`
-    : `unset JEV_LINT_CLOUD_HOOK; ${apiKeyHookEnvironment.replaceAll("\n", "; ")}; exec "$hook" "$@"`;
+    : `${trackHook}; unset JEV_LINT_CLOUD_HOOK; ${apiKeyHookEnvironment.replaceAll("\n", "; ")}; "$hook" "$@"; exit $?`;
   return `(root=$(git rev-parse --show-toplevel) || exit 0; hook="$root/.jev-lint/hooks/${name}"; ${findGrant}; ${requireStableHook}; [ -x "$hook" ] || exit 0; ${run}) || exit $?`;
 }
 
