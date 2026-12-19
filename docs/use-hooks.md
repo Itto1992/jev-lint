@@ -35,6 +35,12 @@ mode. Repositories sharing a hooks directory and linked worktrees keep
 separate permissions. Reinstalling a hook without `--cloud-hook` and with
 `--force` revokes its permission in the current worktree.
 
+Each hook update holds a worktree-local lock. A competing install or a
+hook invoked during the update exits with code 2. If an interrupted
+install leaves a lock, check that the process ID in the reported file
+has stopped, remove that lock and repeat the intended `init` command
+with `--force` before committing or pushing.
+
 Both paths are asked of git (`git rev-parse --git-path hooks`, `git
 rev-parse --show-toplevel`) rather than assumed to be `.git/hooks` and the
 current directory, so a worktree's hooks land in the main repository and

@@ -568,18 +568,23 @@ export function cloudGrant(hook: string): string {
 }
 
 const findGrant = `grant=$(git rev-parse --git-path "${cloudGrant('${hook##*/}')}" 2>/dev/null) || grant=`;
+const requireStableHook = 'if [ -n "$grant" ] && [ -e "$grant.lock" ]; then echo "jev-lint: hook update in progress or interrupted ($grant.lock)" >&2; exit 2; fi';
 const runApprovedHook = `if [ -f "$grant" ] && cmp -s "$grant" "$hook"; then unset JEV_LINT_API_KEY_HOOK; JEV_LINT_CLOUD_HOOK=1 exec sh "$grant" "$@"; fi`;
 
 export function customCloudHook(name: string): string {
-  return `(hook="$(git rev-parse --show-toplevel)"/.jev-lint/hooks/${name}; [ -x "$hook" ] || exit 0; ${findGrant}; ${runApprovedHook})`;
+  return `(hook="$(git rev-parse --show-toplevel)"/.jev-lint/hooks/${name}; ${findGrant}; ${requireStableHook}; [ -x "$hook" ] || exit 0; ${runApprovedHook})`;
 }
 
 export function hookShim(): string {
-  return shimWith(`${findGrant}
-${runApprovedHook}
+  return worktreeShim(apiKeyHookEnvironment);
+}
+
+function worktreeShim(environment: string, checkUpdate = true): string {
+  const preflight = checkUpdate ? `${findGrant}\n${requireStableHook}\n` : "";
+  return shimWith(`${checkUpdate ? "" : findGrant + "\n"}${runApprovedHook}
 unset JEV_LINT_CLOUD_HOOK
-${apiKeyHookEnvironment}
-`);
+${environment}
+`, preflight);
 }
 
 function legacyWorktreeShim(environment: string): string {
@@ -594,17 +599,18 @@ fi
 }
 
 export function isLegacyShim(installed: string): boolean {
-  return installed === legacyWorktreeShim(apiKeyHookEnvironment)
+  return installed === worktreeShim(apiKeyHookEnvironment, false)
+    || installed === legacyWorktreeShim(apiKeyHookEnvironment)
     || ["", "export JEV_LINT_CLOUD_HOOK=1\n", apiKeyHookEnvironment + "\n"].some(setup => installed === shimWith(setup));
 }
 
-function shimWith(setup: string): string {
+function shimWith(setup: string, preflight = ""): string {
   return `#!/bin/sh
 # jev-lint hook shim, written by \`jev-lint init\`. The hook itself is
 # \`.jev-lint/hooks/<name>\` in the repository, where it can be reviewed.
 root=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0
 hook="$root/.jev-lint/hooks/$(basename "$0")"
-[ -x "$hook" ] || exit 0
+${preflight}[ -x "$hook" ] || exit 0
 ${setup}exec "$hook" "$@"
 `;
 }
