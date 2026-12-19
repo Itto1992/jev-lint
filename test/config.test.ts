@@ -685,6 +685,30 @@ await testAsync("config: a clone with the shim but not yet the body can still co
   }
 });
 
+await testAsync("config: first Cloud activation cannot replace the selected API key review", async () => {
+  const here = process.cwd(), dir = realpathSync(mkdtempSync(join(tmpdir(), "jev-hook-activation-")));
+  try {
+    process.chdir(dir);
+    execFileSync("git", ["init", "-q"]);
+    assert.equal((await runInit(["init", "--pre-commit"])).code, 0);
+    writeFileSync("npx", "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+    const body = ".jev-lint/hooks/pre-commit";
+    writeFileSync(body, `#!/bin/sh
+if [ ! -e activation ]; then
+  "${process.execPath}" --experimental-strip-types "${join(here, "src/cli.ts")}" init --pre-commit --cloud-hook --force >/dev/null
+  echo $? > activation
+  exec "$0" "$@"
+fi
+${initialHook()}`);
+    const result = spawnSync("git", ["hook", "run", "pre-commit"], {
+      env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, TYPESAFE_API_KEY: randomUUID() },
+    });
+    assert.equal(result.status, 1);
+    assert.equal(readFileSync("activation", "utf8").trim(), "2");
+    assert.equal((await runInit(["init", "--pre-commit", "--cloud-hook", "--force"])).code, 0);
+  } finally { process.chdir(here); rmSync(dir, { recursive: true, force: true }); }
+});
+
 await testAsync("config: Cloud hooks exclude updates from approval through the last review", async () => {
   const here = process.cwd(), dir = realpathSync(mkdtempSync(join(tmpdir(), "jev-active hook-")));
   try {

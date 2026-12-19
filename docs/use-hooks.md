@@ -35,12 +35,13 @@ mode. Repositories sharing a hooks directory and linked worktrees keep
 separate permissions. Reinstalling a hook without `--cloud-hook` and with
 `--force` revokes its permission in the current worktree.
 
-While a Cloud hook checks its approved script and runs the review, it
-keeps a directory named `jev-lint-cloud-<name>.run.<pid>` beside the
-approval file. An update or revocation for that hook exits with code 2.
-Retry the command after the review finishes. If a hook was interrupted,
-check that the hook and its review processes have stopped before removing
-the empty directory reported by `init`.
+With writable Git metadata, the shim creates a directory named
+`jev-lint-cloud-<name>.run.<pid>` before selecting the review and removes
+it when the hook exits. Enabling, refreshing or revoking Cloud for that
+hook exits with code 2 during the run. Retry the command after the review
+finishes. If a hook was interrupted, check that the hook and its review
+processes have stopped before removing the empty directory reported by
+`init`.
 
 Each hook update holds a worktree-local lock. A competing install or a
 hook invoked during the update exits with code 2. If replacing the hook
