@@ -82,17 +82,13 @@ Inspect the shim at the path reported by `init` and move it aside. Run
 `init` again with the intended flags before resuming Git operations.
 Repeat the Cloud installation in each checkout that needs it.
 
-For a hook managed by another tool, `init` prints the line to add.
-Replace any previous Cloud line with the new one after stopping older
-reviews. It skips the review if permission is absent or the tracked hook
-has changed.
-
-For example, a default install prints the following command.
-
-```
-.git/hooks/pre-commit already exists and was left alone; add this line to it:
-  "$(git rev-parse --show-toplevel)"/.jev-lint/hooks/pre-commit
-```
+For a hook managed by another tool, add the full line printed by `init`
+to the shell hook. Stop earlier reviews and replace any older line for
+the same hook. The line runs the review in a subshell and propagates
+failures to Git even if the hook has more commands afterwards. A clean
+or skipped review lets those commands continue. The ordinary line clears
+Cloud settings before invoking the tracked hook. The Cloud line skips
+the review if permission is absent or the tracked hook has changed.
 
 Committing `.jev-lint/hooks/` means every clone gets the hook back the
 moment someone there runs `jev-lint init --pre-commit` again -- no shared
