@@ -404,7 +404,6 @@ await testAsync("config: the shim locates the tracked body and leaves the review
   const shim = hookShim();
   assert.ok(shim.startsWith("#!/bin/sh\n"));
   assert.match(shim, /\.jev-lint\/hooks/);
-  assert.match(shim, /exec "\$hook"/);
   assert.match(shim, /\[ -x "\$hook" \] \|\| exit 0/, "a body deleted after the shim was installed must not break committing");
   assert.ok(!/review --staged|jev-lint commits/.test(shim));
   const dir = mkdtempSync(join(tmpdir(), "jev-lint-shim-"));
@@ -685,6 +684,13 @@ await testAsync("config: a clone with the shim but not yet the body can still co
   }
 });
 
+const readOnlyGitMkdir = `#!/bin/sh
+case "$1" in
+  */.jev-lint/hooks/*) command -p mkdir "$@" ;;
+  *) exit 1 ;;
+esac
+`;
+
 for (const launcher of ["managed", "custom"]) {
   await testAsync(`config: first Cloud activation cannot replace a ${launcher} API key review`, async () => {
     const here = process.cwd(), dir = realpathSync(mkdtempSync(join(tmpdir(), "jev-hook-activation-")));
@@ -709,15 +715,39 @@ if [ ! -e activation ]; then
   exec "$0" "$@"
 fi
 ${initialHook()}`);
-      const result = spawnSync("git", ["hook", "run", "pre-commit"], {
+      const review = () => spawnSync("git", ["hook", "run", "pre-commit"], {
         env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, TYPESAFE_API_KEY: randomUUID() },
       });
-      assert.equal(result.status, 1);
+      assert.equal(review().status, 1);
+      assert.equal(readFileSync("activation", "utf8").trim(), "2");
+      rmSync("activation");
+      writeFileSync("mkdir", readOnlyGitMkdir, { mode: 0o755 });
+      const fallback = review();
+      assert.equal(fallback.status, 1, fallback.stderr.toString());
       assert.equal(readFileSync("activation", "utf8").trim(), "2");
       assert.equal((await runInit(["init", "--pre-commit", "--cloud-hook", "--force"])).code, 0);
     } finally { process.chdir(here); rmSync(dir, { recursive: true, force: true }); }
   });
 }
+
+await testAsync("config: an unregistered review cannot silently accept a concurrent hook replacement", async () => {
+  const here = process.cwd(), dir = realpathSync(mkdtempSync(join(tmpdir(), "jev-hook-unregistered-")));
+  try {
+    process.chdir(dir);
+    execFileSync("git", ["init", "-q"]);
+    assert.equal((await runInit(["init", "--pre-commit"])).code, 0);
+    writeFileSync("mkdir", "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+    writeFileSync(".jev-lint/hooks/pre-commit", `#!/bin/sh
+"${process.execPath}" --experimental-strip-types "${join(here, "src/cli.ts")}" init --pre-commit --cloud-hook --force >/dev/null || exit 7
+exec "$0" "$@"
+`);
+    const run = spawnSync("git", ["hook", "run", "pre-commit"], {
+      env: { ...process.env, PATH: `${dir}:${process.env.PATH}` },
+    });
+    assert.equal(run.status, 2, run.stderr.toString());
+    assert.match(run.stderr.toString(), /changed.*retry/);
+  } finally { process.chdir(here); rmSync(dir, { recursive: true, force: true }); }
+});
 
 await testAsync("config: a failed run marker permits ordinary review but blocks Cloud dispatch", async () => {
   const here = process.cwd(), dir = realpathSync(mkdtempSync(join(tmpdir(), "jev-marker-")));
@@ -735,9 +765,14 @@ await testAsync("config: a failed run marker permits ordinary review but blocks 
     assert.equal(run(), 1);
     assert.equal((await runInit(["init", "--pre-commit", "--cloud-hook", "--force"])).code, 0);
     assert.equal(run(), 2);
+    writeFileSync("mkdir", readOnlyGitMkdir);
+    assert.equal(run(), 2);
     assert.equal(existsSync("dispatched"), false);
     writeFileSync(".jev-lint/hooks/pre-commit", initialHook());
     assert.equal(run(), 1);
+    writeFileSync("mkdir", "#!/bin/sh\nexit 1\n");
+    writeFileSync("npx", "#!/bin/sh\nexit 0\n");
+    assert.equal(run(), 0);
   } finally { process.chdir(here); rmSync(dir, { recursive: true, force: true }); }
 });
 

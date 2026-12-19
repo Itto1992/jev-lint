@@ -150,6 +150,15 @@ export function cmdInitHook(opts: Options, out: Log, log: Log, which: "pre-commi
   }
 }
 
+function activeHookRun(path: string): string | undefined {
+  const dir = dirname(path);
+  if (!existsSync(dir)) return undefined;
+  const prefix = basename(path) + ".run.";
+  const active = readdirSync(dir, { withFileTypes: true }).find(entry =>
+    entry.isDirectory() && entry.name.startsWith(prefix) && /^[1-9]\d*$/.test(entry.name.slice(prefix.length)));
+  return active && join(dir, active.name);
+}
+
 function installHook(opts: Options, out: Log, log: Log, which: "pre-commit" | "pre-push",
   { root, hooksDir, grant, readOnly }: { root: string; hooksDir: string; grant: string; readOnly: boolean }): number {
   const bodyDir = join(root, ".jev-lint", "hooks");
@@ -191,11 +200,9 @@ function installHook(opts: Options, out: Log, log: Log, which: "pre-commit" | "p
   const pending: HookChange[] = [];
   try {
     if (opts.cloudHook || granted) {
-      const prefix = basename(grant) + ".run.";
-      const active = readdirSync(dirname(grant), { withFileTypes: true }).find(entry =>
-        entry.isDirectory() && entry.name.startsWith(prefix) && /^[1-9]\d*$/.test(entry.name.slice(prefix.length)));
+      const active = activeHookRun(grant) ?? activeHookRun(body);
       if (active) {
-        log(`Cannot update ${which} while a hook is active. After an interruption, verify that the hook and its reviews have stopped before removing ${join(dirname(grant), active.name)}.`);
+        log(`Cannot update ${which} while a hook is active. After an interruption, verify that the hook and its reviews have stopped before removing ${active}.`);
         return 2;
       }
     }
