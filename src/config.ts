@@ -569,6 +569,7 @@ export function cloudGrant(hook: string): string {
 
 const findGrant = `grant=$(git rev-parse --git-path "${cloudGrant('${hook##*/}')}" 2>/dev/null) || grant=`;
 const requireStableHook = 'if [ -n "$grant" ] && [ -e "$grant.lock" ]; then echo "jev-lint: hook update in progress or interrupted ($grant.lock)" >&2; exit 2; fi';
+const hasUpstream = "git rev-parse --abbrev-ref '@{upstream}' >/dev/null 2>&1";
 const runApprovedHook = [
   'active=;',
   'if [ -n "$grant" ] && [ -w "${grant%/*}" ]; then',
@@ -580,14 +581,19 @@ const runApprovedHook = [
   'approved=$(cat "$grant" && printf .) || exit 2;',
   'if printf %s "${approved%.}" | cmp -s - "$hook"; then',
   requireStableHook + ";",
-  'if [ -z "$active" ]; then [ -n "$JEV_LINT_GOOGLE_CLOUD_PROJECT" ] || exit 0; echo "jev-lint: Cloud review requires writable Git metadata ($grant)" >&2; exit 2; fi;',
+  'if [ -z "$active" ]; then [ -n "$JEV_LINT_GOOGLE_CLOUD_PROJECT" ] || exit 0;',
+  `if [ "\${hook##*/}" = pre-push ] && ! ${hasUpstream}; then exit 0; fi;`,
+  'echo "jev-lint: Cloud review requires writable Git metadata ($grant)" >&2; exit 2; fi;',
   'unset JEV_LINT_API_KEY_HOOK;',
   'JEV_LINT_CLOUD_HOOK=1 sh -c "${approved%.}" "$hook" "$@"; exit $?; fi; fi;',
   requireStableHook,
 ].join(" ");
 
-export function customCloudHook(name: string): string {
-  return `(hook="$(git rev-parse --show-toplevel)"/.jev-lint/hooks/${name}; ${findGrant}; ${requireStableHook}; [ -x "$hook" ] || exit 0; if [ -f "$grant" ]; then ${runApprovedHook}; fi)`;
+export function customHookCommand(name: string, cloud: boolean): string {
+  const run = cloud
+    ? `if [ -f "$grant" ]; then ${runApprovedHook}; fi`
+    : `unset JEV_LINT_CLOUD_HOOK; ${apiKeyHookEnvironment.replaceAll("\n", "; ")}; exec "$hook" "$@"`;
+  return `(root=$(git rev-parse --show-toplevel) || exit 0; hook="$root/.jev-lint/hooks/${name}"; ${findGrant}; ${requireStableHook}; [ -x "$hook" ] || exit 0; ${run}) || exit $?`;
 }
 
 const shimHeader = `#!/bin/sh
@@ -707,7 +713,7 @@ export function initialPushHook(cloud = false): string {
 # Judges the commits not yet on the upstream -- does each message describe
 # its diff -- prints every finding, and blocks the push only on a rule with
 # \`severity: error\`. Skip it once with \`git push --no-verify\`.
-if ! git rev-parse --abbrev-ref '@{upstream}' >/dev/null 2>&1; then
+if ! ${hasUpstream}; then
   echo "jev-lint: no upstream for this branch yet, skipping the commit review" >&2
   exit 0
 fi

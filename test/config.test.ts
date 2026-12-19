@@ -1051,6 +1051,68 @@ await testAsync("config: a competing hook manager keeps its launcher during a fo
   } finally { process.chdir(here); rmSync(dir, { recursive: true, force: true }); }
 });
 
+await testAsync("config: an approved first push skips even with read-only Git metadata", async () => {
+  const here = process.cwd(), dir = mkdtempSync(join(tmpdir(), "jev-first-push-"));
+  try {
+    process.chdir(dir);
+    execFileSync("git", ["init", "-q"]);
+    assert.equal((await runInit(["init", "--pre-push", "--cloud-hook"])).code, 0);
+    fs.chmodSync(".git", 0o555);
+    try {
+      const result = spawnSync("git", ["hook", "run", "pre-push"], {
+        env: { ...process.env, JEV_LINT_GOOGLE_CLOUD_PROJECT: "lint-project" },
+      });
+      assert.equal(result.status, 0, result.stderr.toString());
+    } finally { fs.chmodSync(".git", 0o755); }
+  } finally { process.chdir(here); rmSync(dir, { recursive: true, force: true }); }
+});
+
+await testAsync("config: failed body installation leaves an unused shared hooks path inactive", async () => {
+  const here = process.cwd(), dir = realpathSync(mkdtempSync(join(tmpdir(), "jev-publish-")));
+  try {
+    process.chdir(dir);
+    execFileSync("git", ["init", "-q"]);
+    execFileSync("git", ["config", "core.hooksPath", "shared"]);
+    mkdirSync(".jev-lint/hooks", { recursive: true });
+    const body = join(dir, ".jev-lint/hooks/pre-commit");
+    writeFileSync(body, "#!/bin/sh\ntouch invoked\n", { mode: 0o755 });
+    const rename = fs.renameSync;
+    const fail = mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+      if (to === body) throw new Error("body denied");
+      rename(from, to);
+    });
+    try {
+      syncBuiltinESMExports();
+      const result = await runInit(["init", "--pre-commit", "--cloud-hook", "--force"]);
+      assert.equal(result.code, 2);
+      assert.match(result.log, /body denied/);
+    } finally { fail.mock.restore(); syncBuiltinESMExports(); }
+    assert.equal(existsSync("shared/pre-commit"), false);
+    assert.equal(existsSync(".git/jev-lint-cloud-pre-commit"), false);
+    execFileSync("git", ["hook", "run", "--ignore-missing", "pre-commit"]);
+    assert.equal(existsSync("invoked"), false);
+  } finally { process.chdir(here); rmSync(dir, { recursive: true, force: true }); }
+});
+
+await testAsync("config: a custom ordinary launcher isolates restored bodies from Cloud settings", async () => {
+  const here = process.cwd(), dir = mkdtempSync(join(tmpdir(), "jev-hook-manager-"));
+  try {
+    process.chdir(dir);
+    execFileSync("git", ["init", "-q"]);
+    const path = ".git/hooks/pre-commit";
+    writeFileSync(path, "#!/bin/sh\ntrue\n", { mode: 0o755 });
+    const installed = await runInit(["init", "--pre-commit"]);
+    const command = installed.out.split("\n").find(line => line.includes("/.jev-lint/hooks/") && line.startsWith("  "));
+    assert.ok(command);
+    writeFileSync(path, `#!/bin/sh\n${command}\ntrue\n`);
+    writeFileSync(".jev-lint/hooks/pre-commit", '#!/bin/sh\n[ -z "$JEV_LINT_GOOGLE_CLOUD_PROJECT$JEV_LINT_GOOGLE_ACCESS_TOKEN$JEV_LINT_CLOUD_HOOK" ] || exit 7\nexit 1\n');
+    const run = spawnSync("git", ["hook", "run", "pre-commit"], {
+      env: { ...process.env, JEV_LINT_GOOGLE_CLOUD_PROJECT: "lint-project", JEV_LINT_GOOGLE_ACCESS_TOKEN: randomUUID(), JEV_LINT_CLOUD_HOOK: "1" },
+    });
+    assert.equal(run.status, 1);
+  } finally { process.chdir(here); rmSync(dir, { recursive: true, force: true }); }
+});
+
 await testAsync("config: a custom hook propagates findings only while the Cloud hook is authorized", async () => {
   const here = process.cwd(), dir = mkdtempSync(join(tmpdir(), "jev custom hook "));
   try {
@@ -1069,13 +1131,22 @@ await testAsync("config: a custom hook propagates findings only while the Cloud 
       assert.equal(result.code, 0, result.log);
       const command = result.out.split("\n").find(line => line.includes("/.jev-lint/hooks/") && line.startsWith("  "));
       assert.ok(command);
-      const run = () => spawnSync("sh", ["-c", command], {
+      writeFileSync(path, `#!/bin/sh\n${command}\ntouch continued\n`);
+      const run = () => spawnSync("git", ["hook", "run", hook], {
         env: { ...process.env, JEV_LINT_GOOGLE_CLOUD_PROJECT: "lint-project", JEV_LINT_API_KEY_HOOK: "1" },
       }).status;
+      rmSync("continued", { force: true });
       assert.equal(run(), 1);
+      assert.equal(existsSync("continued"), false);
+      const lock = `.git/jev-lint-cloud-${hook}.lock`;
+      writeFileSync(lock, "updating");
+      assert.equal(run(), 2);
+      assert.equal(existsSync("continued"), false);
+      rmSync(lock);
       const body = `.jev-lint/hooks/${hook}`, original = readFileSync(body);
       writeFileSync(body, "#!/bin/sh\nexit 2\n");
       assert.equal(run(), 0);
+      assert.ok(existsSync("continued"));
       writeFileSync(body, original);
       assert.equal((await runInit(["init", "--" + hook, "--force"])).code, 0);
       assert.equal(run(), 0);

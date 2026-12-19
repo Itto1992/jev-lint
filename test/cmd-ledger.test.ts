@@ -7,7 +7,7 @@ import { Jev } from "../src/jev.ts";
 import { answeringModel } from "../src/model.ts";
 import { Cache } from "../src/cache.ts";
 import { Ledger } from "../src/ledger.ts";
-import { loadDocumentLedger, prepareDocuments, replayDocuments, scanDocuments, type DocumentManifest } from "../src/documents.ts";
+import { DOCUMENT_QUESTION, loadDocumentLedger, prepareDocuments, replayDocuments, scanDocuments, type DocumentManifest } from "../src/documents.ts";
 import { testAsync } from "./harness.ts";
 
 const answering = (choice: string, model = "jev-1.14.0") => new Jev({ model, apiKey: "fixture", fetch: async () => Response.json({ model, answers: { q0000: {
@@ -118,6 +118,39 @@ await testAsync("cmd-ledger: pruning stale answers retains older judgments witho
     writeFileSync(join(cwd, "b.md"), "New requirement.");
     assert.equal((await cli(["ledger", "compact", "--document-manifest", "manifest.json", "--model", "jev-1.14.0"])).code, 0);
     assert.equal(replayDocuments(input, loadDocumentLedger(dir), { model: "jev-1.14.0" }).status, "complete");
+  });
+});
+
+await testAsync("cmd-ledger: Cloud compaction preserves custom questions and older answers with unknown questions", async () => {
+  await inProject(async (cwd, cli) => {
+    const previous = process.env.JEV_LINT_GOOGLE_CLOUD_PROJECT;
+    process.env.JEV_LINT_GOOGLE_CLOUD_PROJECT = "project-alpha";
+    try {
+      const selector = "google-cloud:gemini-decision-2", model = answeringModel(selector);
+      const input = prepareDocuments(manifest, { cwd }), dir = join(cwd, ".jev-lint", "judgments");
+      const ledger = loadDocumentLedger(dir, model);
+      const question = { ...DOCUMENT_QUESTION, instructions: { task: "Compare required Node versions." } };
+      const older = { ...DOCUMENT_QUESTION, instructions: { task: "Check the runtime." } };
+      await scanDocuments(input, { client: answering("supports", model), ledger, question: older });
+      const [entry] = ledger.entries();
+      const { judgment, comparisonId, target } = entry.value;
+      ledger.put(entry.key, { judgment, comparisonId, target, model });
+      await scanDocuments(input, { client: answering("contradicts", model), ledger, question });
+      await scanDocuments(input, { client: answering("unrelated", model), ledger });
+      ledger.flush({ model });
+      const args = ["ledger", "compact", "--document-manifest", "manifest.json", "--model", selector, "--json"];
+      assert.equal(JSON.parse((await cli([...args, "--dry-run"])).out).dropped, 0);
+      assert.equal((await cli(args)).code, 0);
+      const live = loadDocumentLedger(dir, model);
+      assert.equal(replayDocuments(input, live, { question }).candidates[0].judgment?.choice, "contradicts");
+      assert.equal(replayDocuments(input, live, { question: older }).candidates[0].judgment?.choice, "supports");
+      writeFileSync(join(cwd, "b.md"), "New requirement.");
+      assert.equal(JSON.parse((await cli(args)).out).dropped, 1);
+      assert.equal(replayDocuments(input, loadDocumentLedger(dir, model), { question }).status, "complete");
+    } finally {
+      if (previous === undefined) delete process.env.JEV_LINT_GOOGLE_CLOUD_PROJECT;
+      else process.env.JEV_LINT_GOOGLE_CLOUD_PROJECT = previous;
+    }
   });
 });
 

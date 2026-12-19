@@ -4,7 +4,7 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import { CONFIG_NAMES, cloudGrant, customCloudHook, hookShim, initialConfig, initialHook, initialPushHook, isLegacyShim } from "../config.ts";
+import { CONFIG_NAMES, cloudGrant, customHookCommand, hookShim, initialConfig, initialHook, initialPushHook, isLegacyShim } from "../config.ts";
 import { API_KEY_VARS, fromEnv } from "../jev.ts";
 import { loadRules, shippedRulesPath } from "../rules.ts";
 import type { Options, Log } from "./args.ts";
@@ -170,10 +170,7 @@ function installHook(opts: Options, out: Log, log: Log, which: "pre-commit" | "p
         return 2;
       }
     }
-    if (writeShim) {
-      mkdirSync(hooksDir, { recursive: true });
-      installHookFile(shimPath, shim, 0o755, false, log);
-    }
+    if (writeShim) mkdirSync(hooksDir, { recursive: true });
     if (opts.cloudHook) {
       if (granted && !lstatSync(grant).isFile()) throw new Error(`expected a regular file at ${grant}`);
       const previous = granted ? readFileSync(grant) : null;
@@ -184,6 +181,7 @@ function installHook(opts: Options, out: Log, log: Log, which: "pre-commit" | "p
     }
     if (writeBody) installHookFile(body, generate(opts.cloudHook), 0o755, bodyExists, log);
     if (!opts.cloudHook && granted) rmSync(grant);
+    if (writeShim) installHookFile(shimPath, shim, 0o755, false, log);
   } catch (err: unknown) {
     restoreGrant?.();
     log(`could not install ${which}: ${String(err).slice(0, 160)}`);
@@ -205,8 +203,7 @@ function installHook(opts: Options, out: Log, log: Log, which: "pre-commit" | "p
     out(`${shimPath} already points at it`);
   } else {
     out(`${shimPath} already exists and was left alone; add this line to it:`);
-    const command = opts.cloudHook ? customCloudHook(which) : `"$(git rev-parse --show-toplevel)"/${relBody}`;
-    out(`  ${command}`);
+    out(`  ${customHookCommand(which, opts.cloudHook)}`);
   }
   out("");
   out("The hook itself is tracked in the repository, so it is reviewed like");
