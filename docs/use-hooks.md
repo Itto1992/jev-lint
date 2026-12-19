@@ -75,8 +75,9 @@ the body or refreshing it with `--force` only needs write access to the
 working tree.
 
 `--force` regenerates the tracked hook. The installer only creates a shim
-at an unused path. To migrate an older jev-lint shim for Cloud, first
-stop hooks and their review processes in every checkout that shares it.
+at an unused path. If an older jev-lint shim is present, `--force` and
+Cloud mode changes stop with code 2. To migrate the shim, first stop
+hooks and their review processes in every checkout that shares it.
 Inspect the shim at the path reported by `init` and move it aside. Run
 `init` again with the intended flags before resuming Git operations.
 Repeat the Cloud installation in each checkout that needs it.

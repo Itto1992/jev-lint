@@ -1009,7 +1009,7 @@ await testAsync("config: forcing a hook refresh never replaces an existing share
     const previous = hookShim().split("grant=")[0] + '[ -x "$hook" ] || exit 0\nexec "$hook" "$@"\n';
     writeFileSync(shim, previous, { mode: 0o755 });
     assert.equal((await runInit(["init", "--pre-commit"])).code, 0);
-    assert.equal((await runInit(["init", "--pre-commit", "--force"])).code, 0);
+    assert.equal((await runInit(["init", "--pre-commit", "--force"])).code, 2);
     assert.equal(readFileSync(shim, "utf8"), previous);
     const enable = () => runInit(["init", "--pre-commit", "--cloud-hook", "--force"]);
     const upgrade = await enable();

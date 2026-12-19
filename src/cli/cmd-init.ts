@@ -136,7 +136,7 @@ function installHook(opts: Options, out: Log, log: Log, which: "pre-commit" | "p
     log(`cannot update ${which} with read-only Git metadata`);
     return 2;
   }
-  if (legacy && (opts.cloudHook || granted)) {
+  if (legacy && (opts.force || opts.cloudHook || granted)) {
     log(`Stop older ${which} hooks and their reviews in all shared checkouts. Inspect and move ${shimPath} aside, then repeat init.`);
     return 2;
   }
