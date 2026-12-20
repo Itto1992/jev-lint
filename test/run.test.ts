@@ -1258,25 +1258,75 @@ for (const recorded of [false, true]) {
 
 await testAsync("run: conflicting cold Cloud scores cannot create a blocker from unrelated evidence", async () => {
   const { run } = await import("../src/run.ts");
+  const { Ledger } = await import("../src/ledger.ts");
+  const { CLOUD_CACHE_SCHEMA, readCacheEntry } = await import("../src/cache.ts");
   const cwd = changeFixture();
   try {
-    const opts = { cwd, rules: [changeRule({ severity: "error" })], paths: [], commits: { range: "HEAD" },
-      cachePath: join(cwd, "cache"), recordInstructions: true };
-    const slow = fakeClient(q => q.instruction ? Number.NaN : 0.9);
-    const fast = fakeClient(q => q.instruction ? 0.9 : 0.1);
-    const retry = fakeClient(() => 0.1);
+    const rule = changeRule({ severity: "error" });
+    const model = "google-cloud:gemini-decision-2@lint-project";
+    for (const strictCache of [null, { namespace: "account", repository: "example/project", endpoint: "test", model }]) {
+      const opts = { cwd, rules: [rule], paths: [], commits: { range: "HEAD" }, strictCache,
+        cachePath: join(cwd, strictCache ? "strict" : "cache") };
+      const slow = fakeClient(q => q.instruction ? Number.NaN : 0.9);
+      const fast = fakeClient(q => q.instruction ? 0.9 : 0.1);
+      const denied = fakeClient(() => { throw new JevError("denied", { kind: "auth" }); });
+      const retry = fakeClient(() => 0.1);
+      slow.model = fast.model = denied.model = retry.model = model;
+      const { dispatched, release } = pauseRequests(slow);
+      const late = run({ ...opts, client: slow });
+      await Promise.race([dispatched, late.then(() => assert.fail("missing cold lookup"))]);
+      try {
+        assert.equal((await run({ ...opts, client: fast, recordInstructions: true })).stats.reported, 0);
+      } finally { release(); }
+      assert.equal(blocks((await late).findings, "error"), false);
+      const paused = await run({ ...opts, client: denied });
+      assert.ok(paused.credentialRefused);
+      assert.equal(paused.findings[0]?.category, "advisory");
+      assert.equal(paused.findings[0]?.value, 0.9);
+      assert.equal(blocks(paused.findings, "error"), false);
+      Ledger.load(opts.cachePath, CLOUD_CACHE_SCHEMA, readCacheEntry).compact();
+      const merged = await run({ ...opts, client: retry });
+      assert.equal(merged.cachedCount, 1);
+      assert.equal(merged.stats.reported, 0);
+      assert.equal(merged.stats.missing, 0);
+      assert.equal(retry.asked.length, 2);
+      assert.ok(retry.asked.every(q => isDirectiveQuestion(q as { instructions: Record<string, unknown> })));
+      assert.equal((await run({ ...opts, client: retry })).stats.reported, 0);
+      assert.equal(retry.asked.length, 2);
+    }
+  } finally { rmSync(cwd, { recursive: true, force: true }); }
+});
+
+await testAsync("run: the active Cloud cutoff decides when a competing incomplete verdict needs recovery", async () => {
+  const { run } = await import("../src/run.ts");
+  const cwd = changeFixture();
+  try {
+    const rule = changeRule({ severity: "error" });
+    const opts = { cwd, rules: [rule], paths: [], commits: { range: "HEAD" }, cachePath: join(cwd, "cache") };
+    const slow = fakeClient(q => !q.instruction ? 0.95 : String(q.body).includes("left-pad") ? 0.1 : Number.NaN);
+    const fast = fakeClient(() => 0.6);
+    const retry = fakeClient(() => 0.9);
     slow.model = fast.model = retry.model = "google-cloud:gemini-decision-2@lint-project";
     const { dispatched, release } = pauseRequests(slow);
     const late = run({ ...opts, client: slow });
     await Promise.race([dispatched, late.then(() => assert.fail("missing cold lookup"))]);
     try {
-      assert.equal((await run({ ...opts, client: fast })).stats.reported, 0);
+      assert.ok(blocks((await run({ ...opts, client: fast })).findings, "error"));
     } finally { release(); }
-    assert.equal(blocks((await late).findings, "error"), false);
-    const merged = await run({ ...opts, client: retry });
-    assert.equal(merged.cachedCount, 1);
-    assert.equal(merged.stats.reported, 0);
-    assert.equal(merged.stats.missing, 0);
+    assert.equal((await late).findings[0]?.category, "advisory");
+    const low = await run({ ...opts, client: retry });
+    assert.ok(blocks(low.findings, "error"));
+    assert.equal(low.findings[0]?.value, 0.6);
+    assert.equal(retry.spent.calls, 0);
+    const higher = { ...opts, client: retry, cutoffs: { [rule.id]: 0.8 } };
+    const recovered = await run(higher);
+    assert.ok(blocks(recovered.findings, "error"));
+    assert.equal(recovered.findings[0]?.value, 0.95);
+    assert.deepEqual(recovered.findings[0]?.instructionScores, [0.1, 0.9]);
+    assert.equal(retry.asked.length, 1);
+    assert.match(String((retry.asked[0]!.instructions as { body: string }).body), /changelog/);
+    assert.deepEqual((await run(higher)).findings, recovered.findings);
+    assert.equal(retry.asked.length, 1);
   } finally { rmSync(cwd, { recursive: true, force: true }); }
 });
 
@@ -1471,6 +1521,8 @@ await testAsync("run: Cloud rechecks stale, incomplete or invalid cached directi
       assert.ok(client.asked.every(q => isDirectiveQuestion(q as { instructions: Record<string, unknown> })));
       assert.ok(blocks(result.findings, "error"));
       assert.equal(result.findings[0]?.violates?.length, 2);
+      assert.deepEqual((await run(options)).findings, result.findings);
+      assert.equal(client.asked.length, 2);
     }
   } finally { rmSync(cwd, { recursive: true, force: true }); }
 });

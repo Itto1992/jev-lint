@@ -471,8 +471,17 @@ export async function run({
   const results: Scored[] = [];
   const toAsk: Subject[] = [];
   const wanted = new Map<string, Subject[]>();
+  const cachedAnswer = (key: string, s: Subject) => {
+    const instructions = s.instructions;
+    if (!cloud || s.rule.subject !== "change" || !instructions) return cache.get(key, s.rule.kind);
+    return cache.get(key, s.rule.kind, () => {
+      const checks = directiveQuestions(splitDirectives(instructions.docs), s.id);
+      return { digest: attributionDigest(client!.model, key, checks), count: checks.length,
+        cutoff: cutoffFor(s.rule, cutoffs), maxScore: scaleOf(s.rule) };
+    });
+  };
   for (const s of keyed) {
-    const hit = strictCache || force || !persistTo ? null : cache.get(s.key, s.rule.kind);
+    const hit = strictCache || force || !persistTo ? null : cachedAnswer(s.key, s);
     if (hit) {
       results.push({ subject: s, answer: hit, cached: true });
       if (!cloud || s.rule.subject !== "change") continue;
@@ -550,7 +559,7 @@ export async function run({
    */
   const askBatch = async (batch: Batch, out: Scored[]): Promise<void> => {
     const hits = scope && persistTo && !force ? batch.subjects.map(s => {
-      const answer = cache.get(strictVerdictKey(batch, s, scope), s.rule.kind);
+      const answer = cachedAnswer(strictVerdictKey(batch, s, scope), s);
       return isUsableAnswer(answer, s.rule.kind, scaleOf(s.rule)) ? answer : null;
     }) : null;
     const emit = (s: Subject, answer: Answer | null, cached: boolean) => {
@@ -793,6 +802,10 @@ const STATEMENT_ATTRIBUTE = "This change does what this instruction forbids, or 
 const ALSO_ATTRIBUTE =
   "An instruction about how the work was done rather than what the change contains -- develop test-first, ask when unclear, read the skill before starting -- is not something a diff can show: answer false. An instruction whose terms the change cannot be held against (\"keep it readable\", \"separate concerns\") is the same case, and so is one a formatter, linter or type checker already enforces. A change that does not touch what this instruction is about is false, not unknown.";
 
+function directiveQuestions(directives: Directive[], subjectId = ""): Question[] {
+  return directives.map((d, i) => buildDirectiveQuestion(d, `${subjectId}-a${i}`));
+}
+
 /**
  * One directive's question: the same true/false shape `diff-follows-instructions`
  * itself asks (see `rules/git/diff-follows-instructions/rule.yml`), narrowed
@@ -913,11 +926,11 @@ async function attributeFindings(
     const pending: Asked[] = [];
     for (const item of asked) {
       const { subject, directives } = item;
-      const checks = directives.map((d, i) => buildDirectiveQuestion(d, `${subject.id}-a${i}`));
+      const checks = directiveQuestions(directives, subject.id);
       if (cloud?.cache.path && subject.key && checks.length) {
         item.cacheKey = cloud.scope ? strictVerdictKey(batch, subject, cloud.scope) : subject.key;
         item.digest = attributionDigest(cloud.model, item.cacheKey, checks);
-        const cached = !cloud.force && cloud.cache.getAttribution(item.cacheKey, item.digest, checks.length);
+        const cached = !cloud.force && cloud.cache.getAttribution(item.cacheKey, item.digest, checks.length, item.matches[0].value!);
         if (cached) item.values = [...cached];
       }
       if (!item.values.includes(null)) {
@@ -954,7 +967,7 @@ async function attributeFindings(
         values[i] = answer.value;
         updated = true;
       }
-      if (updated && cacheKey && digest) cloud?.cache.setAttribution(cacheKey, digest, values);
+      if (updated && cacheKey && digest) cloud?.cache.setAttribution(cacheKey, digest, values, item.matches[0].value!);
       apply(item);
       const missing = values.filter(v => v === null).length;
       if (missing > 0) {

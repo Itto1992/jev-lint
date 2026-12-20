@@ -210,6 +210,30 @@ test("cache: resuming a question set preserves the other answers for that verdic
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+test("cache: competing verdicts use only evidence for the active instruction questions", () => {
+  const dir = mkdtempSync(join(tmpdir(), "jev-select-"));
+  try {
+    writeVersion(dir, "a", "2020-01-01T00:00:01Z", 0.95, 0, [0.95], "older");
+    writeVersion(dir, "b", "2020-01-01T00:00:02Z", 0.95, 0, [null], "current");
+    writeVersion(dir, "c", "2020-01-01T00:00:03Z", 0.7, 0, [0.7], "current");
+    const check = (cutoff: number) => () => ({ digest: "current", count: 1, cutoff });
+    const cache = Cache.load(dir);
+    const confirmed = cache.get("item", "noul", check(0.6));
+    assert.equal(confirmed?.value, 0.7);
+    const pending = cache.get("item", "noul", check(0.8));
+    assert.equal(pending?.value, 0.95);
+    assert.deepEqual(cache.getAttribution("item", "current", 1, pending!.value), [null]);
+    cache.setAttribution("item", "current", [0.1], pending!.value);
+    assert.ok(cache.save());
+    Ledger.load(dir, CACHE_SCHEMA, readCacheEntry).compact();
+    const updated = Cache.load(dir);
+    assert.equal(updated.get("item", "noul", check(0.8))?.value, 0.7);
+    assert.deepEqual(updated.getAttribution("item", "current", 1, 0.95), [0.1]);
+    assert.deepEqual(updated.getAttribution("item", "older", 1, 0.95), [0.95]);
+    assert.deepEqual(updated.getAttribution("item", "current", 1, 0.7), [0.7]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("cache: compaction keeps overlapping evidence for each distinct cold verdict", () => {
   for (const [a, b, c] of ["abc", "acb", "bac", "bca", "cab", "cba"]) {
     const dir = mkdtempSync(join(tmpdir(), "jev-cold-"));
