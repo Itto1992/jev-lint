@@ -240,6 +240,15 @@ export interface AskClient {
   askSplitting(state: unknown, questions: Record<string, Question>, untilRefused?: AbortSignal): Promise<SystemOneResponse>;
 }
 
+class InterruptedRetry extends Error {
+  readonly refusal: JevError;
+
+  constructor(failure: JevError, refusal: JevError) {
+    super(failure.message, { cause: failure });
+    this.refusal = refusal;
+  }
+}
+
 class SplitRefusal extends JevError {
   readonly refusal: JevError;
   readonly completed: SystemOneResponse;
@@ -288,6 +297,7 @@ export function requestSession(client: AskClient) {
       try {
         return await client.askSplitting(state, questions, refusal.signal);
       } catch (error) {
+        if (error instanceof InterruptedRetry) throw error.cause;
         if (error instanceof SplitRefusal) {
           session.stop(error.refusal);
           return { ...error.completed, refusal: error.refusal };
@@ -473,7 +483,9 @@ export class Jev implements AskClient {
       if (session) signal = AbortSignal.any([this.control.signal, session.stopped]);
       try { await this.control.wait(ms, signal); }
       catch (cause) {
-        if (session?.stopped.aborted && !untilRefused?.aborted) throw failure;
+        if (cause instanceof JevError && cause === session?.stopped.reason && !untilRefused?.aborted) {
+          throw new InterruptedRetry(failure, cause);
+        }
         throw cause;
       }
     };
@@ -649,7 +661,7 @@ export class Jev implements AskClient {
         collect(await this.askSplitting(state, Object.fromEntries(entries.slice(i, i + size)), untilRefused));
       } catch (error) {
         if (error instanceof SplitRefusal) collect(error.completed);
-        const refusal = error instanceof SplitRefusal ? error.refusal : stopped?.reason ?? error;
+        const refusal = error instanceof SplitRefusal || error instanceof InterruptedRetry ? error.refusal : error;
         if (!completed || !(refusal instanceof JevError) || refusal.kind !== "auth") throw error;
         throw new SplitRefusal(refusal, merged);
       }

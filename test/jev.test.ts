@@ -467,10 +467,36 @@ await testAsync("jev: a proxy refusal during backoff preserves completed nested 
     const result = await pending;
     assert.equal(result.refusal?.status, 401);
     assert.deepEqual(Object.keys(result.answers!), ["a", "b", "c"]);
-    assert.equal(result.usage?.input_tokens, client.spent.inputTokens);
-    assert.equal(result.usage?.output_tokens, client.spent.outputTokens);
+    assert.deepEqual(result.usage, { input_tokens: 36, output_tokens: 3 });
+    assert.equal(client.spent.inputTokens, 36);
+    assert.equal(client.spent.outputTokens, 3);
   }
 });
+
+for (const status of [503, 200]) {
+  await testAsync(`jev: a sibling refusal preserves a dispatched split failure with HTTP ${status}`, async () => {
+    let started!: () => void, finish!: () => void;
+    const dispatched = new Promise<void>(resolve => { started = resolve; });
+    const response = new Promise<void>(resolve => { finish = resolve; });
+    const session = requestSession(new Jev({ apiKey: randomUUID(), baseUrl: "https://proxy.example.org",
+      fetch: async (_, init) => {
+        const ids = Object.keys(JSON.parse(String(init?.body)).questions);
+        if (ids.length > 1) return new Response("max_tokens_exceeded", { status: 400 });
+        if (ids[0] === "sibling") return new Response(null, { status: 401 });
+        if (ids[0] === "a") return Response.json({ answers: { a: { type: "noul", noul: 0.9 } } });
+        started();
+        await response;
+        return new Response("{", { status });
+      },
+    }));
+    const pending = session.askSplitting({}, { a: request.q, b: request.q });
+    await dispatched;
+    await assert.rejects(session.askSplitting({}, { sibling: request.q }), /401/);
+    finish();
+    if (status === 200) await assert.rejects(pending, SyntaxError);
+    else await assert.rejects(pending, (error: unknown) => error instanceof JevError && error.status === 503);
+  });
+}
 
 await testAsync("jev: unrelated split failures still reach the caller", async () => {
   const session = requestSession(new Jev({ apiKey: randomUUID(), retries: 0, fetch: async (_, init) => {
