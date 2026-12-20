@@ -530,21 +530,24 @@ await testAsync("run: a proxy blocking one batch preserves a queued threshold fi
     const paths = ["a.ts", "b.ts"];
     for (const path of paths) writeFileSync(join(cwd, path), "export function f() { return 1; }\n");
     const rule = noulRule({ language: "TypeScript", rule: { kind: "function_declaration" }, threshold: 0.7 });
-    for (const [body, refused] of [["Request blocked", false], ['{"error":"blocked"}', false], ["Denied", true]] as const) {
+    for (const [body, challenge] of [
+      ["Request blocked", ""], ['{"error":"blocked"}', ""],
+      ["Denied", 'Bearer error="insufficient_scope"'], ["Denied", 'Bearer error="invalid_token"'],
+    ]) {
       let sent = 0;
       const client = new Jev({ apiKey: randomUUID(), baseUrl: "https://proxy.example.org",
         beforeSend: async ({ request }) => { if (request === 2) await new Promise<void>(resolve => setImmediate(resolve)); },
         fetch: async (_, init) => {
           if (++sent === 1) return new Response(body, { status: 403,
-            headers: refused ? { "www-authenticate": 'Bearer error="insufficient_scope"' } : {} });
+            headers: challenge ? { "www-authenticate": challenge } : {} });
           const questions = JSON.parse(String(init?.body)).questions;
           return Response.json({ answers: Object.fromEntries(Object.keys(questions).map(id => [id, { type: "noul", noul: 0.9 }])) });
         },
       });
       const result = await run({ cwd, paths, rules: [rule], cachePath: null, client, concurrency: 2 });
-      assert.equal(sent, refused ? 1 : 2);
-      assert.equal(result.stats.missing, refused ? 2 : 1);
-      assert.equal(result.stats.reported, refused ? 0 : 1);
+      assert.equal(sent, 2, challenge);
+      assert.equal(result.stats.missing, 1);
+      assert.equal(result.stats.reported, 1);
       assert.match(result.errors![0].error, /403/);
       assert.doesNotMatch(result.errors![0].error, /HTML/);
     }

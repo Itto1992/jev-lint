@@ -381,14 +381,15 @@ export class Jev implements AskClient {
     return "other";
   }
 
-  private responseKind({ status, headers }: Response, body: string | null): JevErrorKind {
-    if (status === 403 && bearerRefusal(headers.get("www-authenticate") ?? "")) return "auth";
-    const kind = Jev.classify(status, body ?? "", headers);
-    if (status !== 403 || kind !== "auth") return kind;
-    return body === null ? "other" : this.forbiddenKind(body);
+  private responseKind(response: Response, body: string | null): JevErrorKind {
+    const { status, headers } = response;
+    if (status !== 403) return Jev.classify(status, body ?? "", headers);
+    const challenged = bearerRefusal(headers.get("www-authenticate") ?? "");
+    if (!challenged && (body === null || isHtml(body, headers))) return "other";
+    return this.forbiddenKind(response, body, challenged);
   }
 
-  protected forbiddenKind(_body: string): JevErrorKind {
+  protected forbiddenKind(_response: Response, _body: string | null, _challenged: boolean): JevErrorKind {
     return this.endpointIdentity === this.baseUrl && this.baseUrl !== DEFAULT_BASE_URL ? "other" : "auth";
   }
 

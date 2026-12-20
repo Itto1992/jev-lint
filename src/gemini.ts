@@ -33,6 +33,7 @@ export class Gemini extends Jev {
   readonly nativeModel: GeminiModel;
   private readonly endpoint: string;
   private readonly cloudProject?: string;
+  private readonly currentCredential = new WeakMap<Response, () => boolean>();
   constructor({ model = DEFAULT_GEMINI_MODEL, cloudProject: project, apiKey, fetch: transport = globalThis.fetch, ...options }: GeminiOptions = {}) {
     if (!isGeminiModel(model)) throw new JevError("unknown Google decisions model");
     if (project !== undefined) {
@@ -56,6 +57,7 @@ export class Gemini extends Jev {
         void response.body?.cancel().catch(() => {});
         throw new RejectedAdcToken("Google Cloud HTTP 401: check credentials", { kind: "auth", status: 401 });
       }
+      if (response.status === 403 && auth?.isCurrent) this.currentCredential.set(response, auth.isCurrent);
       if (!response.ok) return response;
       const value = await Jev.readProviderJson(response, "Gemini");
       if (!record(value) || !record(value.answers) || !record(value.usage)
@@ -78,8 +80,10 @@ export class Gemini extends Jev {
   }
   override get endpointIdentity(): string { return this.endpoint; }
   override get usd(): number { return this.estimateUsd(this.inputTokens); }
-  protected override forbiddenKind(body: string): JevErrorKind {
-    if (!this.cloudProject) return "auth";
+  protected override forbiddenKind(response: Response, body: string | null, challenged: boolean): JevErrorKind {
+    if (this.currentCredential.get(response)?.() === false) return "other";
+    if (challenged || !this.cloudProject) return "auth";
+    if (body === null) return "other";
     try {
       const status = JSON.parse(body)?.error?.status;
       return status === "PERMISSION_DENIED" || status === "UNAUTHENTICATED" ? "auth" : "other";

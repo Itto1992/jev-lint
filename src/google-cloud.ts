@@ -60,6 +60,7 @@ async function adcToken(timeout: number): Promise<string> {
 export interface CloudAuthorization {
   headers: Record<string, string>;
   invalidate?: () => void;
+  isCurrent?: () => boolean;
 }
 
 export function cloudAuthorization(project: string, lookupTimeoutMs = 15_000) {
@@ -74,6 +75,7 @@ export function cloudAuthorization(project: string, lookupTimeoutMs = 15_000) {
     signal?.throwIfAborted();
     return {
       headers: { authorization: `Bearer ${token}`, "x-goog-user-project": project },
+      isCurrent: () => pending === current,
       invalidate() { if (pending === current) pending = undefined; },
     };
   };
