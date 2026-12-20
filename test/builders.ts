@@ -6,6 +6,7 @@
  */
 import { strict as assert } from "node:assert";
 import { execFileSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { mkdtempSync, writeFileSync, rmSync, mkdirSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -125,15 +126,23 @@ export const manySubjects = (n: number, over: Partial<Subject> = {}): Subject[] 
     subjectOf({ line: i + 1, endLine: i + 1, text: `call${i}()`, ...over }),
   );
 
+export function stubCloudLogin(dir: string) {
+  const previous = process.env;
+  writeFileSync(join(dir, "gcloud"), '#!/bin/sh\necho "$JEV_TEST_ADC"\n', { mode: 0o755 });
+  process.env = { ...previous, PATH: `${dir}:${previous.PATH}`, JEV_TEST_ADC: randomUUID() };
+  return () => { process.env = previous; };
+}
+
 export function hookPackage(root = ".") {
   const pkg = join(root, "node_modules/jev-lint"), yaml = join(root, "node_modules/yaml");
   const astGrep = join(pkg, "node_modules/@ast-grep/cli");
-  for (const dir of [join(root, "node_modules/.bin"), join(pkg, "dist"), join(yaml, "dist"), astGrep]) {
+  for (const dir of [join(root, "node_modules/.bin"), join(pkg, "dist"), join(pkg, "rules/typescript/example"), join(yaml, "dist"), astGrep]) {
     mkdirSync(dir, { recursive: true });
   }
   writeFileSync(join(root, "package-lock.json"), "{}");
   writeFileSync(join(pkg, "package.json"), '{"name":"jev-lint","type":"module","bin":{"jev-lint":"dist/cli.js"}}');
   writeFileSync(join(pkg, "dist/cli.js"), "#!/usr/bin/env node\n", { mode: 0o755 });
+  writeFileSync(join(pkg, "rules/typescript/example/rule.yml"), "ask: original\n");
   writeFileSync(join(yaml, "package.json"), '{"name":"yaml","main":"dist/index.js"}');
   writeFileSync(join(yaml, "dist/index.js"), "first");
   writeFileSync(join(astGrep, "package.json"), '{"name":"@ast-grep/cli"}');

@@ -10,9 +10,8 @@ import { evalCorpus } from "../src/evals.ts";
 import { undeclared } from "../src/rules.ts";
 import { SHIPPED_CUSTOM_LANGUAGES } from "../src/types.ts";
 import { decide, blocks, gate } from "../src/gate.ts";
-import { Jev, JevError } from "../src/jev.ts";
+import { Jev, JevError, type JevOptions } from "../src/jev.ts";
 import { Gemini } from "../src/gemini.ts";
-import { cloudModelIdentity } from "../src/google-cloud.ts";
 import { Clef } from "../src/clef.ts";
 import { OpenRouter } from "../src/openrouter.ts";
 import { buildQuestion } from "../src/questions.ts";
@@ -23,7 +22,7 @@ import { explain } from "../src/schedule.ts";
 import { splitBlocks, textSubjects, MAX_BLOCK_CHARS } from "../src/text.ts";
 import { LANGUAGE_DIRS } from "../src/types.ts";
 import type { Question, Rule, RunResult } from "../src/types.ts";
-import { scoreRule, noulRule, tempRepo, commitRule, changeRule, subjectOf, fakeClient } from "./builders.ts";
+import { scoreRule, noulRule, tempRepo, commitRule, changeRule, subjectOf, fakeClient, stubCloudLogin } from "./builders.ts";
 import { test, testAsync } from "./harness.ts";
 
 const blockRule = (over: Record<string, unknown> = {}): Rule =>
@@ -524,6 +523,34 @@ await testAsync("run: a split refusal counts unusable and unanswered verdicts to
   } finally { rmSync(cwd, { recursive: true, force: true }); }
 });
 
+await testAsync("run: a proxy blocking one batch preserves a queued threshold finding", async () => {
+  const { run } = await import("../src/run.ts");
+  const cwd = mkdtempSync(join(tmpdir(), "jev-proxy-"));
+  try {
+    const paths = ["a.ts", "b.ts"];
+    for (const path of paths) writeFileSync(join(cwd, path), "export function f() { return 1; }\n");
+    const rule = noulRule({ language: "TypeScript", rule: { kind: "function_declaration" }, threshold: 0.7 });
+    for (const [body, refused] of [["Request blocked", false], ['{"error":"blocked"}', false], ["Denied", true]] as const) {
+      let sent = 0;
+      const client = new Jev({ apiKey: randomUUID(), baseUrl: "https://proxy.example.org",
+        beforeSend: async ({ request }) => { if (request === 2) await new Promise<void>(resolve => setImmediate(resolve)); },
+        fetch: async (_, init) => {
+          if (++sent === 1) return new Response(body, { status: 403,
+            headers: refused ? { "www-authenticate": 'Bearer error="insufficient_scope"' } : {} });
+          const questions = JSON.parse(String(init?.body)).questions;
+          return Response.json({ answers: Object.fromEntries(Object.keys(questions).map(id => [id, { type: "noul", noul: 0.9 }])) });
+        },
+      });
+      const result = await run({ cwd, paths, rules: [rule], cachePath: null, client, concurrency: 2 });
+      assert.equal(sent, refused ? 1 : 2);
+      assert.equal(result.stats.missing, refused ? 2 : 1);
+      assert.equal(result.stats.reported, refused ? 0 : 1);
+      assert.match(result.errors![0].error, /403/);
+      assert.doesNotMatch(result.errors![0].error, /HTML/);
+    }
+  } finally { rmSync(cwd, { recursive: true, force: true }); }
+});
+
 await testAsync("run: a refusal stops a second batch waiting for permission but not a later run", async () => {
   const { run } = await import("../src/run.ts");
   const rule = scoreRule({ id: "r", rule: { kind: "function_declaration" } });
@@ -962,13 +989,15 @@ await testAsync("run: independent attribution jobs can retract unrelated finding
     { message: "First", files: { "AGENTS.md": AGENTS_MD, "a.ts": "export const a = 1;" } },
     { message: "Second", files: { "b.ts": "export const b = 2;" } },
   ]);
+  const restore = stubCloudLogin(cwd);
   try {
-    for (const [model, type, expected] of [
-      ["jev-1.14.0", "application/json", 2], ["jev-1.14.0", "text/html", 2],
-      [cloudModelIdentity("lint-project"), "application/json", 1], [cloudModelIdentity("lint-project"), "text/html", 2],
+    const denied = '{"error":{"code":403,"status":"PERMISSION_DENIED"}}';
+    for (const [cloud, body, expected] of [
+      [false, denied, 2], [false, "Request blocked", 2],
+      [true, denied, 1], [true, "Request blocked", 2], [true, "{}", 2],
     ] as const) {
       let verdicts = 0, pending = false, checks = 0;
-      const client = new Jev({ model, apiKey: randomUUID(),
+      const options = {
         beforeSend: async () => {
           if (verdicts !== 2) return;
           if (pending) await new Promise<void>(resolve => setImmediate(resolve));
@@ -976,22 +1005,26 @@ await testAsync("run: independent attribution jobs can retract unrelated finding
         },
         fetch: async (_, init) => {
           const questions: Record<string, Question> = JSON.parse(String(init?.body)).questions;
-          const attribution = isDirectiveQuestion(Object.values(questions)[0]);
+          const { instructions } = Object.values(questions)[0];
+          const attribution = isDirectiveQuestion({ instructions: typeof instructions === "string" ? JSON.parse(instructions) : instructions });
           if (!attribution) verdicts++;
-          else if (++checks === 1) return new Response(type === "text/html" ? "Request blocked" : "{}", {
-            status: 403, headers: { "content-type": type },
+          else if (++checks === 1) return new Response(body, {
+            status: 403, headers: { "content-type": body.startsWith("{") ? "application/json" : "text/html" },
           });
           return Response.json({ answers: Object.fromEntries(Object.keys(questions).map(id =>
-            [id, { type: "noul", noul: attribution ? 0.1 : 0.9 }])) });
+            [id, { type: "noul", noul: attribution ? 0.1 : 0.9 }])), usage: { total_input_tokens: 10, total_output_tokens: 0 } });
         },
-      });
+      } satisfies JevOptions;
+      const client = cloud
+        ? new Gemini({ ...options, cloudProject: "lint-project", model: "gemini-decision-2" })
+        : new Jev({ ...options, apiKey: randomUUID() });
       const result = await run({ cwd, client, rules: [changeRule()], paths: [], commits: { range: "HEAD" }, cachePath: null });
       assert.equal(result.errors?.length, 1);
       assert.match(result.errors![0].error, /attribute:.*403/);
-      assert.equal(checks, expected, model);
-      assert.equal(result.findings.length, expected === 2 ? 1 : 2, model);
+      assert.equal(checks, expected, client.model);
+      assert.equal(result.findings.length, expected === 2 ? 1 : 2, client.model);
     }
-  } finally { rmSync(cwd, { recursive: true, force: true }); }
+  } finally { restore(); rmSync(cwd, { recursive: true, force: true }); }
 });
 
 await testAsync("run: a failed attribution request leaves the finding exactly as the verdict pass left it", async () => {

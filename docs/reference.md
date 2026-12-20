@@ -391,10 +391,11 @@ repository can enable the pre-commit and pre-push hooks independently.
 ```
 
 The [hooks](use-hooks.md#install) require a root lockfile and the local
-CLI. They check the installed files and lockfiles before each invocation when
-`JEV_LINT_GOOGLE_CLOUD_PROJECT` is set. They skip a known non-Cloud model.
-A missing or changed CLI, a changed dependency lockfile or a configuration
-error that prevents determining the model stops Git with exit code 2.
+CLI. When `JEV_LINT_GOOGLE_CLOUD_PROJECT` is set, the hook verifies the
+installation, including packaged rules and lockfiles, before the CLI reads
+the model selection. A failed check stops Git with exit code 2 even if you
+switched models. The verified CLI skips a known non-Cloud model and stops
+with exit code 2 if a configuration error prevents determining the model.
 After verifying an update, renew approval with the same `init` command
 and `--force`.
 
@@ -1640,6 +1641,12 @@ snapshot (a missing source or selector) prevents compaction. Without a manifest,
 verdict cache loses only duplicates. Run it on the main branch: it removes
 only the files it read, and entries keep their time, so a branch that adds a
 file meanwhile still merges cleanly. `--dry-run` prints the counts.
+
+Compaction takes an exclusive lock in the ledger directory and checks
+that its input files still exist. If another compaction is running or has
+replaced those files, rerun the command when it finishes. After an
+interrupted run, remove the empty `.jev-lint-compact.lock` directory only
+after verifying that no compaction is running in that ledger.
 
 ## Upgrading from 0.9
 

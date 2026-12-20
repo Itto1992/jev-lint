@@ -80,6 +80,39 @@ test("ledger: compaction keeps the latest live entry per key in one file and rem
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+test("ledger: overlapping compactions cannot restore judgments another project has pruned", () => {
+  const dir = temp();
+  try {
+    const seed = Ledger.load(dir, "shared", num);
+    seed.put("alpha", 1); seed.put("bravo", 2); seed.flush();
+    const alpha = Ledger.load(dir, "shared", num), bravo = Ledger.load(dir, "shared", num);
+    assert.equal(alpha.compact({ live: ["bravo"] }).dropped, 1);
+    assert.throws(() => bravo.compact({ live: ["alpha"] }), /reload|retry/i);
+    assert.deepEqual(Ledger.load(dir, "shared", num).keys(), ["bravo"]);
+    assert.equal(Ledger.load(dir, "shared", num).compact({ live: ["alpha"] }).dropped, 1);
+    assert.deepEqual(Ledger.load(dir, "shared", num).keys(), []);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("ledger: compaction excludes another publisher and releases its lock on failure", () => {
+  const dir = temp();
+  try {
+    const seed = Ledger.load(dir, "shared", num);
+    seed.put("alpha", 1); seed.put("bravo", 2); seed.flush();
+    const first = Ledger.load<unknown>(dir, "shared", num);
+    first.put("pending", { toJSON() {
+      const other = Ledger.load(dir, "shared", num);
+      assert.throws(() => other.compact({ live: ["alpha"] }), /compaction.*(running|progress|retry)/i);
+      throw new Error("failed to serialize");
+    } });
+    assert.throws(() => first.compact({ live: ["bravo", "pending"] }), /failed to serialize/);
+    const fresh = Ledger.load(dir, "shared", num);
+    assert.deepEqual(fresh.keys(), ["alpha", "bravo"]);
+    assert.equal(fresh.compact({ live: ["alpha"] }).dropped, 1);
+    assert.deepEqual(Ledger.load(dir, "shared", num).keys(), ["alpha"]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("ledger: compaction without a live set only deduplicates, and an empty ledger compacts to nothing", () => {
   const dir = temp();
   try {

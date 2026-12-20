@@ -372,13 +372,20 @@ export class Jev implements AskClient {
    */
   static classify(status: number, body: string, headers?: Headers): JevErrorKind {
     if (status === 400 && body.includes("max_tokens_exceeded")) return "too_big";
-    if (status === 403 && (isHtml(body) || headers?.get("content-type")?.split(";")[0].trim().toLowerCase() === "text/html")) return "other";
+    if (status === 403 && isHtml(body, headers)) return "other";
     if (status === 401 || status === 402 || status === 403) return "auth";
     return "other";
   }
 
-  protected unreadableResponseKind(response: Response): JevErrorKind {
-    return response.status === 403 ? "other" : Jev.classify(response.status, "", response.headers);
+  private responseKind({ status, headers }: Response, body: string | null): JevErrorKind {
+    if (status === 403 && bearerRefusal(headers.get("www-authenticate") ?? "")) return "auth";
+    const kind = Jev.classify(status, body ?? "", headers);
+    if (status !== 403 || kind !== "auth") return kind;
+    return body === null ? "other" : this.forbiddenKind(body);
+  }
+
+  protected forbiddenKind(_body: string): JevErrorKind {
+    return this.endpointIdentity === this.baseUrl && this.baseUrl !== DEFAULT_BASE_URL ? "other" : "auth";
   }
 
   get spent(): Spend {
@@ -519,7 +526,7 @@ export class Jev implements AskClient {
         readError = new JevError(`HTTP ${res.status}: ${timedOut ? "response body timed out" : "could not read response body"}`, {
           cause,
           status: res.status,
-          kind: this.unreadableResponseKind(res),
+          kind: this.responseKind(res, null),
         });
       } finally {
         clearTimeout(timer);
@@ -544,8 +551,8 @@ export class Jev implements AskClient {
         return parsed;
       }
 
-      const kind = readError?.kind ?? Jev.classify(res.status, text, res.headers);
-      const proxied = res.status === 403 && kind === "other" ? " (an HTML page, not from the API: a proxy or firewall refused this request by its content)" : "";
+      const kind = readError?.kind ?? this.responseKind(res, text);
+      const proxied = res.status === 403 && kind === "other" && isHtml(text, res.headers) ? " (an HTML page, not from the API: a proxy or firewall refused this request by its content)" : "";
       const failure = readError ?? new JevError(`HTTP ${res.status}${proxied}: ${this.httpErrorDetail(res.status, text, kind)}`, {
         status: res.status, kind,
       });
@@ -620,8 +627,28 @@ function rateLimitWait(nth: number, baseMs: number, retryAfter: string | null): 
 }
 
 /** The API answers in JSON; a body that opens with markup came from something in front of it. */
-function isHtml(body: string): boolean {
-  return /^\s*</.test(body);
+function isHtml(body: string, headers?: Headers): boolean {
+  return /^\s*</.test(body) || headers?.get("content-type")?.split(";")[0].trim().toLowerCase() === "text/html";
+}
+
+function bearerRefusal(header: string): boolean {
+  const fields = /((?:[^",]|"(?:[^"\\]|\\.)*")*)(?:,|$)/gy;
+  let bearer = false;
+  for (const [, raw] of header.matchAll(fields)) {
+    const field = raw.trim();
+    if (!field) continue;
+    const parameter = /^(?:([^\s=]+)\s+)?([^\s=]+)\s*=\s*(.+)$/.exec(field);
+    if (!parameter) {
+      bearer = /^Bearer$/i.test(field);
+      continue;
+    }
+    const [, scheme, name, value] = parameter;
+    if (scheme) bearer = scheme.toLowerCase() === "bearer";
+    if (!bearer || name.toLowerCase() !== "error") continue;
+    const error = value.startsWith('"') && value.endsWith('"') ? value.slice(1, -1).replace(/\\(.)/g, "$1") : value;
+    if (error === "insufficient_scope" || error === "invalid_token") return true;
+  }
+  return false;
 }
 
 function backoff(attempt: number, retryAfter: string | null): number {

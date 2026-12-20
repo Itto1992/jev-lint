@@ -1676,7 +1676,7 @@ await testAsync("config: Cloud approval expires when the local CLI or its instal
     assert.equal((await approve()).code, 0);
     writeFileSync("package-lock.json", '{"lockfileVersion":3}');
     blocks();
-    for (const file of [yaml, astGrep]) {
+    for (const file of [yaml, astGrep, "node_modules/jev-lint/rules/typescript/example/rule.yml"]) {
       assert.equal((await approve()).code, 0);
       accepts();
       writeFileSync(file, "second");
