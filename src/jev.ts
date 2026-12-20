@@ -354,14 +354,16 @@ export class Jev implements AskClient {
    * (402) -- and it is the same answer for every batch and every pass, so the
    * runner stops on the first one rather than collecting it 69 times.
    *
-   * A 403 that is an HTML page is the exception: that is a proxy or web
-   * application firewall in front of the API refusing this one request by
-   * its content, and every other batch may still be answered. Taking it as
-   * `auth` once stopped a run after one batch and left most of it unasked.
+   * A proxy can refuse a single request with an HTML 403. When the body
+   * cannot be read, only a JSON response identifies an API refusal.
    */
-  static classify(status: number, body: string, headers?: Headers): JevErrorKind {
-    if (status === 400 && body.includes("max_tokens_exceeded")) return "too_big";
-    if (status === 403 && (isHtml(body) || headers?.get("content-type")?.split(";")[0].trim().toLowerCase() === "text/html")) return "other";
+  static classify(status: number, body: string | undefined, headers?: Headers): JevErrorKind {
+    if (status === 400 && body?.includes("max_tokens_exceeded")) return "too_big";
+    if (status === 403) {
+      const type = headers?.get("content-type")?.split(";")[0].trim().toLowerCase();
+      if (body === undefined) return type === "application/json" ? "auth" : "other";
+      if (isHtml(body) || type === "text/html") return "other";
+    }
     if (status === 401 || status === 402 || status === 403) return "auth";
     return "other";
   }
@@ -486,7 +488,7 @@ export class Jev implements AskClient {
         readError = new JevError(`HTTP ${res.status}: ${timedOut ? "response body timed out" : "could not read response body"}`, {
           cause,
           status: res.status,
-          kind: Jev.classify(res.status, "", res.headers),
+          kind: Jev.classify(res.status, undefined, res.headers),
         });
       } finally {
         clearTimeout(timer);

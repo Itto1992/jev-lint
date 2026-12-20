@@ -604,15 +604,14 @@ const runApprovedHook = [
   requireStableHook + ";",
   'if [ "$active" != "$grant.run.$$" ]; then [ -n "$JEV_LINT_GOOGLE_CLOUD_PROJECT" ] || exit 0;',
   'echo "jev-lint: cannot register an active Cloud review ($grant)" >&2; exit 2; fi;',
+  '[ -f "$grant" ] || exit 0;',
   'unset JEV_LINT_API_KEY_HOOK;',
   'JEV_LINT_CLOUD_HOOK=1 sh -c "${approved%.}" "$hook" "$@"; exit $?; fi; fi;',
   requireStableHook,
 ].join(" ");
 
-export function customHookCommand(name: string, cloud: boolean): string {
-  const run = cloud
-    ? `if [ -f "$grant" ]; then ${runApprovedHook}; fi`
-    : `${trackHook}; ${runApiKeyHook}`;
+export function customHookCommand(name: string): string {
+  const run = `${runApprovedHook}; if [ ! -f "$permission" ]; then ${runApiKeyHook}; fi`;
   return `(root=$(git rev-parse --show-toplevel) || exit 0; hook="$root/.jev-lint/hooks/${name}"; ${findGrant}; ${requireStableHook}; [ -x "$hook" ] || exit 0; ${run}) || exit $?`;
 }
 

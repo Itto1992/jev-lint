@@ -130,7 +130,7 @@ export function cmdInitHook(opts: Options, out: Log, log: Log, which: "pre-commi
   try {
     try { installHookFile(grantLock, `${process.pid}\n`, 0o600, false, log); }
     catch (error) {
-      if (opts.cloudHook || !["EACCES", "EPERM", "EROFS"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+      if (opts.cloudHook || opts.revokeCloudHook || !["EACCES", "EPERM", "EROFS"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
       lock = repairLock;
       mkdirSync(dirname(lock), { recursive: true });
       mkdirSync(lock, { mode: 0o700 });
@@ -142,18 +142,22 @@ export function cmdInitHook(opts: Options, out: Log, log: Log, which: "pre-commi
   const readOnly = lock === repairLock;
   let result = 2;
   try {
-    const otherLock = readOnly ? grantLock : repairLock;
-    const competing = lstatSync(otherLock, { throwIfNoEntry: false });
     const granted = !!lstatSync(grant, { throwIfNoEntry: false });
-    const revoking = !readOnly && !opts.cloudHook && opts.force && granted;
-    if (competing && !revoking) log(`Cannot update ${which} while ${otherLock} exists.`);
-    else result = installHook(opts, out, log, which, { root, hooksDir, grant, granted, readOnly });
+    if (opts.revokeCloudHook) {
+      if (granted) rmSync(grant);
+      result = 0;
+    } else {
+      const otherLock = readOnly ? grantLock : repairLock;
+      if (lstatSync(otherLock, { throwIfNoEntry: false })) log(`Cannot update ${which} while ${otherLock} exists.`);
+      else result = installHook(opts, out, log, which, { root, hooksDir, grant, granted, readOnly });
+    }
   } catch (error) {
     if (error instanceof IncompleteHookRollback) {
       log(`hook update incomplete, check ${lock} before reinstalling: ${error.message}`);
       return 2;
     }
-    log(`could not install ${which}: ${String(error).slice(0, 160)}`);
+    const operation = opts.revokeCloudHook ? "revoke Cloud approval for" : "install";
+    log(`could not ${operation} ${which}: ${String(error).slice(0, 160)}`);
   }
   try {
     if (readOnly) rmdirSync(lock);
@@ -161,6 +165,10 @@ export function cmdInitHook(opts: Options, out: Log, log: Log, which: "pre-commi
   } catch (error) {
     log(`could not release ${lock}: ${String(error).slice(0, 160)}`);
     return 2;
+  }
+  if (opts.revokeCloudHook && result === 0) {
+    if (opts.format === "json") out(JSON.stringify({ hook: which, revoked: true }));
+    else out(`Cloud approval removed for future ${which} runs. Reviews already in progress can finish.`);
   }
   return result;
 }
@@ -213,8 +221,8 @@ function installHook(opts: Options, out: Log, log: Log, which: "pre-commit" | "p
 
   const pending: HookChange[] = [];
   try {
-    if (opts.cloudHook || granted) {
-      const active = activeHookRun(grant) ?? (opts.cloudHook && activeHookRun(body));
+    if (opts.cloudHook || writeBody) {
+      const active = activeHookRun(grant) ?? activeHookRun(body);
       if (active) {
         log(`Cannot update ${which} while a hook is active. After an interruption, verify that the hook and its reviews have stopped before removing ${active}.`);
         return 2;
@@ -274,7 +282,7 @@ function installHook(opts: Options, out: Log, log: Log, which: "pre-commit" | "p
     out(`${shimPath} already points at it`);
   } else {
     out(`${shimPath} already exists and was left alone; add this line to it:`);
-    out(`  ${customHookCommand(which, opts.cloudHook)}`);
+    out(`  ${customHookCommand(which)}`);
   }
   out("");
   out("The hook itself is tracked in the repository, so it is reviewed like");

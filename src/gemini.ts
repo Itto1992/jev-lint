@@ -51,7 +51,7 @@ export class Gemini extends Jev {
         headers: { "content-type": "application/json", ...(auth?.headers ?? { "x-goog-api-key": key }) },
         body: JSON.stringify(requestBody(model, original.state, original.questions)),
       });
-      if (auth && response.status === 403 && response.headers.get("content-type")?.split(";")[0].trim().toLowerCase() === "application/json") {
+      if (auth && response.status === 403 && Jev.classify(403, undefined, response.headers) === "auth") {
         void response.body?.cancel().catch(() => {});
         throw new JevError("Google Cloud HTTP 403: check Google Cloud credentials and project permissions", { kind: "auth", status: 403 });
       }
