@@ -1,6 +1,6 @@
 import { strict as assert } from "node:assert";
 import { randomUUID } from "node:crypto";
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, cpSync, rmSync, existsSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, cpSync, rmSync, existsSync, symlinkSync } from "node:fs";
 import { execFileSync, spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -118,6 +118,8 @@ await testAsync("cmd-model: installed Cloud hooks run the local CLI only for the
       rmSync(executable);
       assert.equal(run(cloudModel, ""), "");
       assert.equal(run(cloudModel, "lint-project", 2), "");
+      assert.equal(run("google:gemini-decision-2", "lint-project", 2), "");
+      assert.equal(run("google:gemini-decision-2", ""), "");
       writeFileSync(executable, body, { mode: 0o755 });
       assert.equal(run("google:gemini-decision-2"), "");
       assert.match(run(cloudModel), /^(aiplatform\.googleapis\.com\n)+$/);
@@ -148,6 +150,11 @@ await testAsync("cmd-model: Cloud hooks report unreadable or ambiguous settings 
       assert.equal((await cli([...args, "--model", "jev-1.14.0"])).code, 0);
       rmSync(".jev-lint.yml");
       assert.equal((await cli([...args, "--config", "missing.yml"])).code, 2);
+      rmSync(".jev-lint.yaml");
+      symlinkSync("missing.yml", ".jev-lint.yaml");
+      assert.equal((await cli(args)).code, 2);
+      assert.equal((await cli([...args, "--model", "jev-1.14.0"])).code, 0);
+      rmSync(".jev-lint.yaml");
     }
     assert.equal(existsSync("calls"), false);
     assert.deepEqual(requests, []);

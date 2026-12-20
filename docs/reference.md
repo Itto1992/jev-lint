@@ -387,10 +387,11 @@ repository can enable the pre-commit and pre-push hooks independently.
 ```
 
 The [hooks](use-hooks.md#install) require a root lockfile and the local
-CLI. They check the installed files and lockfiles before each invocation when
-`JEV_LINT_GOOGLE_CLOUD_PROJECT` is set. They skip a known non-Cloud model.
-A missing or changed CLI, a changed dependency lockfile or a configuration
-error that prevents determining the model stops Git with exit code 2.
+CLI. When `JEV_LINT_GOOGLE_CLOUD_PROJECT` is set, the hook verifies the
+installation, including packaged rules and lockfiles, before the CLI reads
+the model selection. A failed check stops Git with exit code 2 even if you
+switched models. The verified CLI skips a known non-Cloud model and stops
+with exit code 2 if a configuration error prevents determining the model.
 After verifying an update, renew approval with the same `init` command
 and `--force`.
 

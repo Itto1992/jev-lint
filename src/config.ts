@@ -20,7 +20,7 @@
  * `threshold:` is an error. Accepting anything that parses would turn a typo into a
  * silently different threshold.
  */
-import { existsSync, readFileSync } from "node:fs";
+import { lstatSync, readFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import YAML from "yaml";
 import { OPENROUTER_JEV } from "./openrouter.ts";
@@ -126,7 +126,7 @@ export function resolveModel(model: string | null, config: Pick<Config, "model" 
 export function findConfig(from: string = process.cwd()): string | null {
   let dir = resolve(from);
   for (;;) {
-    const configsHere = CONFIG_NAMES.map((name) => join(dir, name)).filter((p) => existsSync(p));
+    const configsHere = CONFIG_NAMES.map((name) => join(dir, name)).filter((p) => lstatSync(p, { throwIfNoEntry: false }));
     if (configsHere.length > 1) {
       throw new Error(
         `${configsHere.length} config files in ${dir}: ${configsHere.map((p) => basename(p)).join(", ")} -- keep one config file per directory; jev-lint will not guess which is in force`,
@@ -665,6 +665,7 @@ add(pkg + "/package.json");
 const entry = fs.realpathSync(pkg + "/dist/cli.js");
 if (!fs.statSync(entry).isFile()) throw new Error("Invalid CLI entry point");
 addTree(pkg + "/dist");
+addTree(pkg + "/rules");
 const { createRequire } = require("node:module");
 const resolve = createRequire(entry).resolve;
 addTree(path.dirname(resolve("yaml/package.json")));

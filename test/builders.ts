@@ -128,12 +128,13 @@ export const manySubjects = (n: number, over: Partial<Subject> = {}): Subject[] 
 export function hookPackage(root = ".") {
   const pkg = join(root, "node_modules/jev-lint"), yaml = join(root, "node_modules/yaml");
   const astGrep = join(pkg, "node_modules/@ast-grep/cli");
-  for (const dir of [join(root, "node_modules/.bin"), join(pkg, "dist"), join(yaml, "dist"), astGrep]) {
+  for (const dir of [join(root, "node_modules/.bin"), join(pkg, "dist"), join(pkg, "rules/typescript/example"), join(yaml, "dist"), astGrep]) {
     mkdirSync(dir, { recursive: true });
   }
   writeFileSync(join(root, "package-lock.json"), "{}");
   writeFileSync(join(pkg, "package.json"), '{"name":"jev-lint","type":"module","bin":{"jev-lint":"dist/cli.js"}}');
   writeFileSync(join(pkg, "dist/cli.js"), "#!/usr/bin/env node\n", { mode: 0o755 });
+  writeFileSync(join(pkg, "rules/typescript/example/rule.yml"), "ask: original\n");
   writeFileSync(join(yaml, "package.json"), '{"name":"yaml","main":"dist/index.js"}');
   writeFileSync(join(yaml, "dist/index.js"), "first");
   writeFileSync(join(astGrep, "package.json"), '{"name":"@ast-grep/cli"}');
