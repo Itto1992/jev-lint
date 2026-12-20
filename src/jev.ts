@@ -26,6 +26,10 @@ import type { Question, Spend, SystemOneResponse } from "./types.ts";
 export const DEFAULT_BASE_URL = "https://api.typesafe.ai";
 export const DEFAULT_MODEL = "jev-1.14.0";
 
+export function isCloudModel(model?: string | null): boolean {
+  return !!model?.startsWith("google-cloud:");
+}
+
 /**
  * Where the key and the endpoint come from, in order.
  *
@@ -415,6 +419,7 @@ export class Jev implements AskClient {
   get endpointIdentity(): string { return this.baseUrl; }
 
   protected checkCredentials(): void {
+    if (isCloudModel(this.model)) throw new JevError("Use the Google Cloud selector on run or a scan instead of the direct Jev client", { kind: "auth" });
     if (!this.apiKey) {
       throw new JevError(`no API key; ${API_KEY_SETUP}`, { kind: "auth" });
     }

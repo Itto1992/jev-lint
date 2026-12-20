@@ -3,16 +3,21 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { main } from "../src/cli/main.ts";
-import { Jev } from "../src/jev.ts";
+import { Jev, type AskClient } from "../src/jev.ts";
 import { answeringModel } from "../src/model.ts";
 import { Cache } from "../src/cache.ts";
 import { Ledger } from "../src/ledger.ts";
 import { DOCUMENT_QUESTION, loadDocumentLedger, prepareDocuments, replayDocuments, scanDocuments, type DocumentManifest } from "../src/documents.ts";
 import { testAsync } from "./harness.ts";
 
-const answering = (choice: string, model = "jev-1.14.0") => new Jev({ model, apiKey: "fixture", fetch: async () => Response.json({ model, answers: { q0000: {
-  type: "choice", choice, confidence: 1, probabilities: { supports: 0, contradicts: 0, unrelated: 0, insufficient_context: 0, [choice]: 1 },
-} } }) });
+const answering = (choice: string, model = "jev-1.14.0"): AskClient => ({
+  model, servedModel: model, spent: { calls: 0, inputTokens: 0, usd: 0, ms: 0 },
+  async askSplitting() {
+    this.spent.calls++;
+    return { model, answers: { q0000: { type: "choice", choice, confidence: 1,
+      probabilities: { supports: 0, contradicts: 0, unrelated: 0, insufficient_context: 0, [choice]: 1 } } } };
+  },
+});
 const manifest: DocumentManifest = { schema: "jev-lint-documents-manifest-1", files: { a: { path: "a.md", role: "reference" }, b: { path: "b.md", role: "document" } },
   comparisons: [{ id: "runtime", topic: "Node floor", mode: "semantic", reference: { source: "a" }, target: { source: "b" } }] };
 

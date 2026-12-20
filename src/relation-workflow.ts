@@ -1,4 +1,4 @@
-import { Jev } from "./jev.ts";
+import { createLibraryClient } from "./model.ts";
 import { isDeepStrictEqual } from "node:util";
 import { scanRelations, type RelationsOptions } from "./relations.ts";
 import { parseRelationReport } from "./relation-report.ts";
@@ -20,7 +20,7 @@ export interface RelationWorkflowResult {
 
 /** Discovery and retrieval remain screening. The final input is retained for independent replay. */
 export async function screenRelationWorkflow(raw: RelationInput, options: RelationWorkflowOptions = {}): Promise<RelationWorkflowResult> {
-  const client = options.client ?? new Jev(options.clientOptions);
+  const client = options.client ?? createLibraryClient(options.clientOptions);
   return runWorkflow(raw, options, (input) => scanRelations(input, { ...options, client }));
 }
 

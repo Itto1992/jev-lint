@@ -27,6 +27,14 @@ function clientOf(deny = false) {
   return { client, sends: () => sends };
 }
 
+await testAsync("relation-workflow: invalid Cloud routing fails before transmitting excerpts", async () => {
+  let sent = 0;
+  const clientOptions = { model: "google-cloud:gemini-decision-2", baseUrl: "https://proxy.example.org",
+    fetch: async () => { sent++; return Response.json({}); } };
+  await assert.rejects(screenRelationWorkflow(relationInputOf(), { clientOptions }), /endpoint/);
+  assert.equal(sent, 0);
+});
+
 await testAsync("relation-workflow: discovery and bounded context retrieval yield a replayable final report", async () => {
   const input = fixture(), client = clientOf();
   const result = await screenRelationWorkflow(input, { discovery: {}, client: client.client });

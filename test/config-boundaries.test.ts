@@ -13,6 +13,7 @@ test("config-boundaries: commands cannot bypass configuration resolution", () =>
     'import { resolveModelSelection as select } from "../config.ts";',
     'opts.apiKeyEnv = "MY_KEY";',
     'import { createModelClient as create } from "../model.ts";',
+    'import { createLibraryClient as create } from "../model.ts";',
     'import { Jev as Client } from "../jev.ts"; const client = new Client();',
     'import * as provider from "../gemini.ts"; const client = new provider.Gemini();',
     'import * as config from "../config.ts";',

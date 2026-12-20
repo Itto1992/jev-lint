@@ -9,9 +9,7 @@ import { abortable } from "./request-control.ts";
 export const CLOUD_MODEL = "gemini-decision-2";
 export const CLOUD_SETUP = "Install gcloud and run gcloud auth application-default login";
 
-export function isCloudModel(model?: string | null): boolean {
-  return !!model?.startsWith("google-cloud:");
-}
+export { isCloudModel } from "./jev.ts";
 
 export function cloudProject(project = fromEnv(["JEV_LINT_GOOGLE_CLOUD_PROJECT"])): string {
   if (!project || !/^[a-z][a-z0-9-]{4,28}[a-z0-9]$/.test(project)) {

@@ -19,6 +19,7 @@ await testAsync("audit-run: a scan binds every candidate to a clean source snaps
     assert.equal(result.candidates[0]!.disposition, "below-threshold");
     assert.match(result.candidates[0]!.contextHash!, /^[a-f0-9]{64}$/);
     assert.equal(result.usage.requests, 1);
+    await assert.rejects(scan({ ...options, client: null, model: "google-cloud:unknown" }), /unknown Google Cloud/);
     assert.equal((await scan({ ...options, identity: { ...identity, runId: "run-00002" } })).usage.requests, 1);
     await assert.rejects(scan({ ...options, cachePath: join(cwd, "cache.json"), modelRevision: "fixed-model" }), /outside/);
     await assert.rejects(scan({ ...options, identity: { ...identity, sourceSha: "b".repeat(40) } }), /snapshot/);

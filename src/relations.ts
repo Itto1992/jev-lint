@@ -1,4 +1,5 @@
-import { Jev, type AskClient, type JevOptions } from "./jev.ts";
+import type { AskClient, JevOptions } from "./jev.ts";
+import { createLibraryClient } from "./model.ts";
 import type { ChoiceQuestion } from "./types.ts";
 import { planRelations, relationState, type RelationPlanOptions } from "./relation-plan.ts";
 import { parseRelationInput, readRelationJudgment, relationDigest, type RelationInput, type RelationCandidate, type RelationReport, type RelationJudgment } from "./relation-contract.ts";
@@ -24,7 +25,7 @@ export interface RelationsOptions extends RelationPlanOptions {
 export async function scanRelations(raw: RelationInput, options: RelationsOptions = {}): Promise<RelationReport> {
   const input = parseRelationInput(raw), plan = planRelations(input, options);
   const question = prepareQuestion(options.question);
-  const client = options.client ?? new Jev(options.clientOptions);
+  const client = options.client ?? createLibraryClient(options.clientOptions);
   const before = { ...client.spent };
   const candidates: RelationCandidate[] = [], errors: RelationReport["errors"] = [];
   const sources = new Map(input.sources.map((source) => [source.id, source]));
