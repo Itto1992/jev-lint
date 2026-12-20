@@ -1410,6 +1410,35 @@ await testAsync("run: a blocked Cloud refresh reservation preserves evidence and
   } finally { rmSync(cwd, { recursive: true, force: true }); }
 });
 
+await testAsync("run: a Cloud change survives interruption during its instruction check", async () => {
+  const { run } = await import("../src/run.ts");
+  const { spawnSync } = await import("node:child_process");
+  const cwd = changeFixture();
+  try {
+    const client = fakeClient(() => 0.9);
+    client.model = "google-cloud:gemini-decision-2@lint-project";
+    const opts = { client, cwd, rules: [changeRule({ severity: "error" })], paths: [],
+      commits: { range: "HEAD" }, cachePath: join(cwd, "cache") };
+    const stopped = spawnSync(process.execPath, ["--experimental-strip-types", "--input-type=module", "--eval", `
+      import { run } from "${new URL("../src/run.ts", import.meta.url).href}";
+      import { changeRule, fakeClient } from "${new URL("./builders.ts", import.meta.url).href}";
+      const client = fakeClient(q => { if (q.instruction) process.exit(72); return 0.8; });
+      client.model = process.argv[3];
+      await run({ client, cwd: process.argv[1], cachePath: process.argv[2], rules: [changeRule({ severity: "error" })],
+        paths: [], commits: { range: "HEAD" } });
+    `, cwd, opts.cachePath, client.model], { encoding: "utf8", timeout: 15000 });
+    assert.equal(stopped.status, 72, stopped.stderr);
+    const resumed = await run(opts);
+    assert.equal(resumed.cachedCount, 1);
+    assert.equal(resumed.findings[0]?.value, 0.8);
+    assert.ok(blocks(resumed.findings, "error"));
+    assert.equal(client.asked.length, 2);
+    assert.ok(client.asked.every(q => isDirectiveQuestion(q as { instructions: Record<string, unknown> })));
+    assert.deepEqual((await run(opts)).findings, resumed.findings);
+    assert.equal(client.asked.length, 2);
+  } finally { rmSync(cwd, { recursive: true, force: true }); }
+});
+
 await testAsync("run: a later Cloud refresh in another process wins across a clock rollback", async () => {
   const { run } = await import("../src/run.ts");
   const { execFileSync } = await import("node:child_process");

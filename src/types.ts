@@ -860,6 +860,7 @@ export interface RunResult extends GateResult {
   cache?: unknown;
   errors?: RunError[];
   credentialRefused?: boolean;
+  cacheWriteFailed?: boolean;
   stderr?: string;
   skippedByDiff?: number;
   /** Subjects under an `exclude` path, never judged. */

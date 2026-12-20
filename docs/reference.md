@@ -1344,6 +1344,13 @@ zero or cached as clean. Cached and recorded verdicts are also checked at the
 gate. An incomplete attribution follow-up keeps the original finding and
 reports an error; only a complete set of usable negative answers can retract it.
 
+With caching enabled, a check saves its primary verdicts before asking
+about individual instructions. Google Cloud checks append newly answered
+instructions in a second save. If the process stops during that step, a
+rerun can resume from the saved verdicts. If a Cloud check cannot save its
+results, `--json` includes `cacheWriteFailed: true`. A blocking finding
+still exits `1`. An otherwise successful check exits `3`.
+
 For Google Cloud, the cache retains each answered instruction, even when
 a later request fails. Concurrent checks of the same change with the same
 whole-change score combine answers for matching instruction questions.
@@ -1541,9 +1548,8 @@ The verdict cache is the ledger directory `.jev-lint/verdicts/`, relative to
 the config's directory, and is meant to be committed: a run over the same
 commit answers from it, and CI lints from it with no API key. It is trusted
 input -- anything that can add a file to it can silence a rule or invent a
-finding. A run that answers from it writes nothing; a run that learns adds one
-file of what it learned, so two branches that both learned something merge
-without a conflict. See [Judgment ledgers](#judgment-ledgers).
+finding. A run that answers from it writes nothing. Each save appends a new
+file, so two branches that both learned something merge without a conflict. See [Judgment ledgers](#judgment-ledgers).
 
 `JEV_LINT_CACHE` selects a verdict cache for the current environment. The
 priority is `--cache` / `-c`, then a non-empty `JEV_LINT_CACHE`, then the

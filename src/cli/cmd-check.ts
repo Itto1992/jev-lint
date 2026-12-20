@@ -86,5 +86,5 @@ export async function cmdCheck(
   // A nonblocking finding does not make an incomplete run successful.
   if (blocks(result.findings, opts.failOn)) return 1;
   if (result.credentialRefused && !commitsRange && stagedCloudMode(opts) === "live") return CLOUD_HOOK_REFUSED;
-  return result.errors?.length || result.stats.missing > 0 ? 3 : 0;
+  return result.cacheWriteFailed || result.errors?.length || result.stats.missing > 0 ? 3 : 0;
 }

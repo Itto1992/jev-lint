@@ -278,8 +278,8 @@ function mergeScores(base: CachedAttribution, previous: CachedAttribution): Cach
 /**
  * The verdict cache over a {@link Ledger} directory. Since 0.10 the cache is a
  * directory of append-only files rather than one file rewritten whole: a run
- * that answers from it writes nothing, and a run that learns writes one new
- * file holding only what it learned, so branches merge without conflicts.
+ * that answers from it writes nothing. Each save appends only what it learned,
+ * so branches merge without conflicts.
  */
 export class Cache {
   /** null disables persistence entirely; the cache then only dedupes in memory. */
@@ -442,6 +442,8 @@ export class Cache {
   }
 
   private readonly pending = new Map<string, CacheEntry>();
+
+  get hasPendingWrites(): boolean { return this.pending.size > 0; }
 
   /** Append what this run learned as one ledger file. True when nothing failed, including when there was nothing to write. */
   save({ model = null }: { model?: string | null } = {}): boolean {

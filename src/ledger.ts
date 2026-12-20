@@ -6,9 +6,9 @@
  * every run, so two branches that both learned something rewrote the same file
  * and Git could not merge them. The ledger is shaped so Git never has to:
  *
- *   - **Append-only files.** A run that learned something adds one new file,
+ *   - **Append-only files.** Each flush of new answers adds one file,
  *     named `<UTC time>-<random>.jsonl`; it never edits an earlier one. Two
- *     branches add two differently named files, and their merge is the union.
+ *     branches add differently named files, and their merge is the union.
  *   - **Content-addressed keys.** The caller's key covers what the model was
  *     shown and nothing else, so an unrelated edit retires no answer, and a key
  *     already in the ledger is never asked again. A re-run is not a re-roll.

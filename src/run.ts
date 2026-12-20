@@ -633,6 +633,8 @@ export async function run({
   });
   const asked = passes === 1 ? (perPass[0] ?? []) : mergePasses(perPass, cutoffs);
   results.push(...asked);
+  const saveVerdicts = () => !persistTo || !cache.hasPendingWrites || cache.save({ model: jev.servedModel ?? jev.model });
+  saveVerdicts();
 
   let gated = gate(results, { cutoffs, unsureBelow, loose });
   if (cloud || requests.refused) {
@@ -653,7 +655,7 @@ export async function run({
     // into the lists and the counts a report reads (see gate.ts).
     gated = collect(gated.all, { cutoffs, unsureBelow, loose });
   }
-  if (persistTo) cache.save({ model: jev.servedModel ?? jev.model });
+  const cacheWriteFailed = cloud && !saveVerdicts();
   if (explain && !requests.refused) await explainFindings(gated.findings, batches, requests, reportFailure);
   // Attached by identity rather than by position: `gate` happens to map 1:1
   // over its input, and relying on that is the same coupling that once
@@ -677,6 +679,7 @@ export async function run({
     cache,
     errors,
     ...(requests.refused && cloud && { credentialRefused: true }),
+    ...(cacheWriteFailed && { cacheWriteFailed: true }),
     stderr,
     skippedByDiff,
     excluded,
