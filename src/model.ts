@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { extname } from "node:path";
-import { Jev, API_KEY_VARS, API_KEY_SETUP, DEFAULT_MODEL, USD_PER_MTOK, fromEnv, type JevOptions, type AskClient } from "./jev.ts";
+import { Jev, requestSession, API_KEY_VARS, API_KEY_SETUP, DEFAULT_MODEL, USD_PER_MTOK, fromEnv, type JevOptions, type AskClient } from "./jev.ts";
 import { OpenRouter, OPENROUTER_MODELS, OPENROUTER_JEV, OPENROUTER_ENDPOINT, OPENROUTER_KEY_SETUP, type OpenRouterModel } from "./openrouter.ts";
 import { Gemini, GEMINI_ENDPOINT, GEMINI_USD_PER_MTOK, GEMINI_KEY_SETUP, isGeminiModel, type GeminiModel } from "./gemini.ts";
 import { CLOUD_MODEL, CLOUD_SETUP, cloudCredentialsAvailable, cloudEndpoint, cloudModelIdentity, cloudProject, isCloudModel } from "./google-cloud.ts";
@@ -67,6 +67,24 @@ export function answeringModel(requested: string | null = null, baseUrl: string 
   const spec = modelSpec(requested, baseUrl);
   return spec.provider === "google" && spec.cloudProject ? cloudModelIdentity(spec.cloudProject) : spec.model;
 }
+class CloudScan implements AskClient {
+  private readonly client: AskClient;
+  readonly askSplitting: ReturnType<typeof requestSession>["askSplitting"];
+
+  constructor(client: AskClient) {
+    this.client = client;
+    this.askSplitting = requestSession(client).askSplitting;
+  }
+
+  get model() { return this.client.model; }
+  get servedModel() { return this.client.servedModel; }
+  get spent() { return this.client.spent; }
+}
+
+export function scanSession(client: AskClient): AskClient {
+  return isCloudModel(client.model) && !(client instanceof CloudScan) ? new CloudScan(client) : client;
+}
+
 export function createLibraryClient(options: JevOptions = {}): AskClient {
   return isCloudModel(resolveModel(options.model ?? null)) ? createModelClient(options) : new Jev(options);
 }

@@ -1,5 +1,5 @@
 import { strict as assert } from "node:assert";
-import { Jev } from "../src/jev.ts";
+import { Jev, JevError, type AskClient } from "../src/jev.ts";
 import { screenRelationWorkflow, parseRelationWorkflow } from "../src/relation-workflow.ts";
 import { parseRelationReport } from "../src/relations.ts";
 import { relationDigest } from "../src/relation-contract.ts";
@@ -33,6 +33,32 @@ await testAsync("relation-workflow: invalid Cloud routing fails before transmitt
     fetch: async () => { sent++; return Response.json({}); } };
   await assert.rejects(screenRelationWorkflow(relationInputOf(), { clientOptions }), /endpoint/);
   assert.equal(sent, 0);
+});
+
+await testAsync("relation-workflow: Cloud refusal applies to later context rounds of the same scan", async () => {
+  const input = fixture();
+  const relation = relationInputOf().relations[0];
+  relation.targets[0].quote = input.sources[1].content;
+  relation.targets[0].endLine = 2;
+  input.relations = [relation, { ...relation, id: "other" }];
+  for (const cloud of [true, false]) {
+    const source = clientOf();
+    let requests = 0;
+    const client: AskClient = {
+      model: cloud ? "google-cloud:gemini-decision-2@lint-project" : "fixture",
+      servedModel: null, get spent() { return source.client.spent; },
+      async askSplitting(...args) {
+        if (++requests === 2) throw new JevError("refused", { kind: "auth", status: 403 });
+        return source.client.askSplitting(...args);
+      },
+    };
+    const workflow = await screenRelationWorkflow(input, { client });
+    assert.equal(workflow.rounds.length, 2);
+    assert.equal(workflow.rounds[0].report.coverage.answered, 1);
+    assert.equal(requests, cloud ? 2 : 4);
+    assert.equal(workflow.stopReason, cloud ? "request-failed" : "answered");
+    assert.deepEqual(await parseRelationWorkflow(workflow, input), workflow);
+  }
 });
 
 await testAsync("relation-workflow: discovery and bounded context retrieval yield a replayable final report", async () => {

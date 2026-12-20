@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
-import { DEFAULT_MODEL, requestSession, type AskClient, type JevOptions } from "./jev.ts";
-import { answeringModel, createLibraryClient } from "./model.ts";
+import { DEFAULT_MODEL, type AskClient, type JevOptions } from "./jev.ts";
+import { answeringModel, createLibraryClient, scanSession } from "./model.ts";
 import { relationDigest, readRelationJudgment, type RelationJudgment } from "./relation-contract.ts";
 import { Ledger } from "./ledger.ts";
 import { CLOUD_MODEL, isCloudModel } from "./google-cloud.ts";
@@ -90,7 +90,7 @@ export interface ScanDocumentsOptions {
 export async function scanDocuments(raw: DocumentInput, { client, clientOptions, snapshotCheck, question: rawQuestion = DOCUMENT_QUESTION, ledger, resample = false }: ScanDocumentsOptions = {}): Promise<DocumentReport> {
   const input = structuredClone(raw); validateDocumentInput(input); client ??= createLibraryClient(clientOptions);
   if (ledger && ledger.namespace !== documentNamespace(client.model)) throw new Error("Open the document ledger with loadDocumentLedger(dir, client.model)");
-  const requests = isCloudModel(client.model) ? requestSession(client) : client;
+  const requests = scanSession(client);
   const question = prepareQuestion(rawQuestion), questionDigest = relationDigest({ q0000: question });
   const before = { ...client.spent }, candidates: DocumentCandidate[] = [], errors: DocumentReport["errors"] = [];
   let reused = 0;
