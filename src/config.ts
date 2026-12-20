@@ -660,13 +660,13 @@ if (!locks.length) throw new Error("Missing root lockfile");
 locks.forEach(add);
 add(cli);
 const pkg = "node_modules/jev-lint";
-if (fs.existsSync(pkg + "/dist")) addTree(pkg + "/dist");
-if (fs.existsSync(pkg + "/package.json")) {
-  add(pkg + "/package.json");
-  const resolve = require("node:module").createRequire(path.join(fs.realpathSync(pkg), "dist", "cli.js")).resolve;
-  for (const dependency of ["yaml", "@ast-grep/cli"]) {
-    addTree(path.dirname(resolve(dependency + "/package.json")));
-  }
+add(pkg + "/package.json");
+const entry = fs.realpathSync(pkg + "/dist/cli.js");
+if (!fs.statSync(entry).isFile()) throw new Error("Invalid CLI entry point");
+addTree(pkg + "/dist");
+const resolve = require("node:module").createRequire(entry).resolve;
+for (const dependency of ["yaml", "@ast-grep/cli"]) {
+  addTree(path.dirname(resolve(dependency + "/package.json")));
 }
 process.stdout.write(digest.digest("hex"));
 `;

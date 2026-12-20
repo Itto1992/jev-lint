@@ -11,6 +11,7 @@ import { Gemini } from "../src/gemini.ts";
 import { Jev, requestSession } from "../src/jev.ts";
 import { modelCachePath } from "../src/model.ts";
 import { shippedRulesPath } from "../src/rules.ts";
+import { hookPackage } from "./builders.ts";
 import { testAsync } from "./harness.ts";
 
 async function project(run: (requests: string[]) => Promise<void>) {
@@ -70,7 +71,7 @@ function cleanBatch() {
 }
 
 function hookProject() {
-  writeFileSync("package-lock.json", "{}");
+  hookPackage();
   const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.org", ...args], { stdio: "pipe" });
   git("commit", "-qm", "Add identity");
   git("branch", "base");
@@ -98,7 +99,6 @@ await testAsync("cmd-model: installed Cloud hooks run the local CLI only for the
     stubAdc();
     hookProject();
     writeFileSync("npx", "#!/bin/sh\necho called >> npx-calls\nexit 23\n", { mode: 0o755 });
-    mkdirSync("node_modules/.bin", { recursive: true });
     for (const hook of ["pre-commit", "pre-push"]) {
       const install = () => cli(["init", `--${hook}`, "--cloud-hook", "--json"]);
       assert.equal((await install()).code, 2);
@@ -158,7 +158,6 @@ await testAsync("cmd-model: manual Git aliases need an explicit model when a hoo
   await project(async () => {
     stubAdc();
     hookProject();
-    mkdirSync("node_modules/.bin", { recursive: true });
     writeFileSync("node_modules/.bin/jev-lint", "#!/bin/sh\nexit 2\n", { mode: 0o755 });
     writeFileSync(".jev-lint.yaml", `model: ${cloudModel}\nrules: { typescript/fn-name-promises: on, git/commit-message-describes-diff: on }\n`);
     for (const [hook, command] of [["pre-commit", "review --staged"], ["pre-push", "commits '@{upstream}..HEAD'"]]) {
@@ -269,7 +268,6 @@ await testAsync("cmd-model: checking out a Cloud hook cannot upgrade an ordinary
   await project(async () => {
     stubAdc();
     const git = hookProject();
-    mkdirSync("node_modules/.bin", { recursive: true });
     writeFileSync("node_modules/.bin/jev-lint", `#!/bin/sh\nexec "${process.execPath}" --experimental-strip-types hook.mjs "$@"\n`, { mode: 0o755 });
     writeFileSync(".jev-lint.yaml", `model: ${cloudModel}\nrules: { typescript/fn-name-promises: on, git/commit-message-describes-diff: on, git/diff-follows-instructions: on }\n`);
     for (const hook of ["pre-commit", "pre-push"]) {
@@ -299,7 +297,6 @@ await testAsync("cmd-model: ordinary Git hooks keep Cloud review opt-in even wit
   await project(async () => {
     stubAdc();
     const git = hookProject();
-    mkdirSync("node_modules/.bin", { recursive: true });
     writeFileSync("node_modules/.bin/jev-lint", "#!/bin/sh\nexit 2\n", { mode: 0o755 });
     writeFileSync("npx", `#!/bin/sh
 if [ -n "$JEV_LINT_GOOGLE_CLOUD_PROJECT" ]; then echo inherited >> npx-cloud; fi
