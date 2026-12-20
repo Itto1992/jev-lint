@@ -12,6 +12,7 @@ import { SHIPPED_CUSTOM_LANGUAGES } from "../src/types.ts";
 import { decide, blocks, gate } from "../src/gate.ts";
 import { Jev, JevError } from "../src/jev.ts";
 import { Gemini } from "../src/gemini.ts";
+import { cloudModelIdentity } from "../src/google-cloud.ts";
 import { Clef } from "../src/clef.ts";
 import { OpenRouter } from "../src/openrouter.ts";
 import { buildQuestion } from "../src/questions.ts";
@@ -955,16 +956,19 @@ await testAsync("run: a refusal still lets an empty instruction list retract a c
   } finally { rmSync(cwd, { recursive: true, force: true }); }
 });
 
-await testAsync("run: a proxy block during attribution lets the next check retract an unrelated finding", async () => {
+await testAsync("run: independent attribution jobs can retract unrelated findings unless Cloud credentials were refused", async () => {
   const { run } = await import("../src/run.ts");
   const cwd = tempRepo([
     { message: "First", files: { "AGENTS.md": AGENTS_MD, "a.ts": "export const a = 1;" } },
     { message: "Second", files: { "b.ts": "export const b = 2;" } },
   ]);
   try {
-    for (const type of ["application/json", "text/html"]) {
+    for (const [model, type, expected] of [
+      ["jev-1.14.0", "application/json", 2], ["jev-1.14.0", "text/html", 2],
+      [cloudModelIdentity("lint-project"), "application/json", 1], [cloudModelIdentity("lint-project"), "text/html", 2],
+    ] as const) {
       let verdicts = 0, pending = false, checks = 0;
-      const client = new Jev({ apiKey: randomUUID(),
+      const client = new Jev({ model, apiKey: randomUUID(),
         beforeSend: async () => {
           if (verdicts !== 2) return;
           if (pending) await new Promise<void>(resolve => setImmediate(resolve));
@@ -984,8 +988,8 @@ await testAsync("run: a proxy block during attribution lets the next check retra
       const result = await run({ cwd, client, rules: [changeRule()], paths: [], commits: { range: "HEAD" }, cachePath: null });
       assert.equal(result.errors?.length, 1);
       assert.match(result.errors![0].error, /attribute:.*403/);
-      assert.equal(checks, type === "text/html" ? 2 : 1, type);
-      assert.equal(result.findings.length, type === "text/html" ? 1 : 2, type);
+      assert.equal(checks, expected, model);
+      assert.equal(result.findings.length, expected === 2 ? 1 : 2, model);
     }
   } finally { rmSync(cwd, { recursive: true, force: true }); }
 });

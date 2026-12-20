@@ -445,7 +445,7 @@ await testAsync("cmd-model: Google Cloud holds queued sends until a JSON-labeled
       const [queued, blocked] = await Promise.allSettled([pending, session.askSplitting({}, questions)]);
       assert.ok(blocked.status === "rejected" && /403/.test(blocked.reason.message));
       assert.equal(early, false);
-      if (body?.startsWith("<")) {
+      if (body === null || body.startsWith("<")) {
         assert.equal(sends, 2);
         assert.equal(queued.status, "fulfilled");
       } else {
@@ -456,26 +456,34 @@ await testAsync("cmd-model: Google Cloud holds queued sends until a JSON-labeled
   });
 });
 
-await testAsync("cmd-model: Google Cloud limits a stalled JSON refusal even when the stream ignores cancellation", async () => {
+await testAsync("cmd-model: Google Cloud bounds stalled 403 reads even when cancellation never settles", async () => {
   await project(async () => {
     stubAdc();
-    let sent = 0, cancelled = false;
-    const client = new Gemini({ cloudProject: "lint-project", model: "gemini-decision-2", timeoutMs: 150,
-      fetch: async () => {
-        if (++sent > 1) return cleanBatch();
-        let timer: ReturnType<typeof setTimeout>;
-        return new Response(new ReadableStream({
-          start(controller) { timer = setTimeout(() => controller.close(), 1200); },
-          cancel() { clearTimeout(timer); cancelled = true; },
-        }), { status: 403, headers: { "content-type": "application/json" } });
-      },
-    });
-    const session = requestSession(client);
-    const questions = { n: { type: "noul" as const, instructions: {}, criteria: { true: "yes", false: "no" } } };
-    await assert.rejects(session.askSplitting({}, questions), /403/);
-    assert.ok(cancelled);
-    await assert.rejects(session.askSplitting({}, questions), /403/);
-    assert.equal(sent, 1);
+    for (const confirmed of [true, false]) {
+      let sent = 0, cancelled = false;
+      const client = new Gemini({ cloudProject: "lint-project", model: "gemini-decision-2", timeoutMs: 150,
+        fetch: async () => {
+          if (++sent > 1) return cleanBatch();
+          const headers = new Headers({ "content-type": "application/json" });
+          if (confirmed) headers.set("www-authenticate", 'Bearer realm="cloud", error="insufficient_scope"');
+          return new Response(new ReadableStream({
+            cancel() { cancelled = true; return new Promise<void>(() => {}); },
+          }), { status: 403, headers });
+        },
+      });
+      const session = requestSession(client);
+      const questions = { n: { type: "noul" as const, instructions: {}, criteria: { true: "yes", false: "no" } } };
+      let timer: ReturnType<typeof setTimeout>;
+      const deadline = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("request did not settle")), 1500);
+      });
+      const failed = Promise.race([session.askSplitting({}, questions), deadline]).finally(() => clearTimeout(timer));
+      await assert.rejects(failed, /403/);
+      assert.ok(cancelled);
+      if (confirmed) await assert.rejects(session.askSplitting({}, questions), /403/);
+      else assert.ok((await session.askSplitting({}, questions)).answers?.n);
+      assert.equal(sent, confirmed ? 1 : 2);
+    }
   });
 });
 

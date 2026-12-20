@@ -117,6 +117,27 @@ await testAsync("jev: a refusal preserves the verdict of an already dispatched r
   assert.equal(sent, 2);
 });
 
+await testAsync("jev: a refusal preserves failures of dispatched requests without retrying them", async () => {
+  for (const status of [503, 429, 403, 200]) {
+    let sent = 0, finish!: () => void;
+    const response = new Promise<void>(resolve => { finish = resolve; });
+    const session = requestSession(new Jev({ apiKey: randomUUID(), retries: 1, fetch: async () => {
+      if (++sent > 1) return new Response(null, { status: 401 });
+      await response;
+      const body = status === 200
+        ? new ReadableStream({ start(controller) { controller.error(new Error("broken response")); } })
+        : "<html>blocked</html>";
+      return new Response(body, { status, headers: { "retry-after": "0" } });
+    } }));
+    const pending = session.askSplitting({}, request);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    await assert.rejects(session.askSplitting({}, request), /401/);
+    finish();
+    await assert.rejects(pending, (error: unknown) => error instanceof JevError && error.status === status);
+    assert.equal(sent, 2);
+  }
+});
+
 await testAsync("jev: a refusal releases a pending preparation that ignores its signal", async () => {
   let preparing = false;
   class Delayed extends Jev {
@@ -218,6 +239,37 @@ await testAsync("jev: a proxy's unreadable 403 leaves later requests available r
 });
 
 for (const Provider of [Jev, Gemini, OpenRouter, Clef]) {
+  await testAsync(`jev: ${Provider.name} stops queued requests on 401 and 402 headers without waiting for the body`, async () => {
+    for (const status of [401, 402]) {
+      let sends = 0, cancelled = false, allow!: () => void;
+      const permission = new Promise<void>(resolve => { allow = resolve; });
+      const options = {
+        apiKey: randomUUID(), accountId: "example",
+        beforeSend: async ({ request }: { request: number }) => { if (request === 1) await permission; },
+        fetch: async () => {
+          if (++sends > 1) return new Response(null, { status });
+          setImmediate(allow);
+          return new Response(new ReadableStream({
+            cancel() { cancelled = true; return new Promise<void>(() => {}); },
+          }), { status });
+        },
+      };
+      const session = requestSession(new Provider(options));
+      const requests = Promise.allSettled([session.askSplitting({}, request), session.askSplitting({}, request)]);
+      let timer: ReturnType<typeof setTimeout>;
+      const deadline = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`HTTP ${status}: timed out after ${sends} sends`)), 1000);
+      });
+      const results = await Promise.race([requests, deadline]).finally(() => clearTimeout(timer));
+      assert.equal(sends, 1);
+      assert.ok(cancelled);
+      for (const result of results) {
+        assert.ok(result.status === "rejected" && result.reason instanceof JevError
+          && result.reason.kind === "auth" && result.reason.status === status);
+      }
+    }
+  });
+
   await testAsync(`jev: ${Provider.name} never repeats a request after success headers`, async () => {
     for (const timeout of [false, true]) {
       let sends = 0;

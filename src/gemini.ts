@@ -79,8 +79,9 @@ export class Gemini extends Jev {
   override get endpointIdentity(): string { return this.endpoint; }
   override get usd(): number { return this.estimateUsd(this.inputTokens); }
   protected override unreadableResponseKind(response: Response) {
-    const type = response.headers.get("content-type")?.split(";")[0].trim().toLowerCase();
-    if (this.cloudProject && response.status === 403 && type === "application/json") return "auth";
+    const challenge = response.headers.get("www-authenticate") ?? "";
+    if (this.cloudProject && response.status === 403 &&
+      /^Bearer\s+(?:realm\s*=\s*"[^"]*"\s*,\s*)?error\s*=\s*"(?:insufficient_scope|invalid_token)"\s*(?:,|$)/i.test(challenge)) return "auth";
     return super.unreadableResponseKind(response);
   }
   protected override httpErrorDetail(status: number, body: string, kind = Jev.classify(status, body)): string {

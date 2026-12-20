@@ -84,7 +84,7 @@ export interface ScanDocumentsOptions {
 export async function scanDocuments(raw: DocumentInput, { client, clientOptions, snapshotCheck, question: rawQuestion = DOCUMENT_QUESTION, ledger, resample = false }: ScanDocumentsOptions = {}): Promise<DocumentReport> {
   const input = structuredClone(raw); validateDocumentInput(input); client ??= new Jev(clientOptions);
   if (ledger && ledger.namespace !== documentNamespace(client.model)) throw new Error("Open the document ledger with loadDocumentLedger(dir, client.model)");
-  const requests = requestSession(client);
+  const requests = isCloudModel(client.model) ? requestSession(client) : client;
   const question = prepareQuestion(rawQuestion), questionDigest = relationDigest({ q0000: question });
   const before = { ...client.spent }, candidates: DocumentCandidate[] = [], errors: DocumentReport["errors"] = [];
   let reused = 0;
