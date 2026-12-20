@@ -1434,7 +1434,8 @@ about individual instructions. Google Cloud checks append newly answered
 instructions in a second save. If the process stops during that step, a
 rerun can resume from the saved verdicts. If a Cloud check cannot save its
 results, `--json` includes `cacheWriteFailed: true`. A blocking finding
-still exits `1`. An otherwise successful check exits `3`.
+still exits `1`. An otherwise successful check exits `3`. For other providers,
+the CLI logs cache write failures to stderr and keeps the verdict exit code.
 
 For Google Cloud, the cache retains each answered instruction, even when
 a later request fails. Concurrent checks of the same change with the same
@@ -1644,7 +1645,12 @@ finding. A run that answers from it writes nothing; a run that learns adds one
 file of what it learned, so two branches that both learned something merge
 without a conflict. See [Judgment ledgers](#judgment-ledgers).
 
-Google Cloud uses a project-specific directory. A Cloud change check can
+The CLI and `run({ model })` use a project-specific directory for Google Cloud.
+With `run({ client })`, the caller chooses the directory. The cache key
+includes the client's project even when several projects share a directory
+or the same strict cache settings. A custom Cloud client must identify its
+project as `google-cloud:gemini-decision-2@<project-id>` in `client.model`
+when persisting verdicts or document judgments. A Cloud change check can
 append two files, one for primary verdicts and one for instruction answers.
 
 `JEV_LINT_CACHE` selects a verdict cache for the current environment. The

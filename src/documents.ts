@@ -3,7 +3,7 @@ import { DEFAULT_MODEL, type AskClient, type JevOptions } from "./jev.ts";
 import { answeringModel, createLibraryClient, scanSession } from "./model.ts";
 import { relationDigest, readRelationJudgment, type RelationJudgment } from "./relation-contract.ts";
 import { Ledger } from "./ledger.ts";
-import { CLOUD_MODEL, isCloudModel } from "./google-cloud.ts";
+import { assertCloudCacheModel, CLOUD_MODEL, isCloudModel } from "./google-cloud.ts";
 import type { ChoiceQuestion } from "./types.ts";
 import { prepareQuestion } from "./relation-questions.ts";
 import { validateDocumentInput, type DocumentInput, type DocumentCandidate, type DocumentReport, type DocumentExcerpt } from "./document-contract.ts";
@@ -89,13 +89,15 @@ export interface ScanDocumentsOptions {
 }
 export async function scanDocuments(raw: DocumentInput, { client, clientOptions, snapshotCheck, question: rawQuestion = DOCUMENT_QUESTION, ledger, resample = false }: ScanDocumentsOptions = {}): Promise<DocumentReport> {
   const input = structuredClone(raw); validateDocumentInput(input); client ??= createLibraryClient(clientOptions);
-  if (ledger && ledger.namespace !== documentNamespace(client.model)) throw new Error("Open the document ledger with loadDocumentLedger(dir, client.model)");
+  const model = client.model;
+  if (ledger && isCloudModel(model)) assertCloudCacheModel(model);
+  if (ledger && ledger.namespace !== documentNamespace(model)) throw new Error("Open the document ledger with loadDocumentLedger(dir, client.model)");
   const requests = scanSession(client);
   const question = prepareQuestion(rawQuestion), questionDigest = relationDigest({ q0000: question });
   const before = { ...client.spent }, candidates: DocumentCandidate[] = [], errors: DocumentReport["errors"] = [];
   let reused = 0;
   for (const comparison of input.comparisons) {
-    const key = documentJudgmentKey(comparison, questionDigest, client.model);
+    const key = documentJudgmentKey(comparison, questionDigest, model);
     const recorded = ledger && !resample ? ledger.get(key) : null;
     if (recorded) { reused += 1; candidates.push(candidate(comparison, recorded.judgment, question)); continue; }
     let judgment: DocumentCandidate["judgment"] = null;
@@ -103,12 +105,12 @@ export async function scanDocuments(raw: DocumentInput, { client, clientOptions,
       const answer = await requests.askSplitting(comparison, { q0000: structuredClone(question) }); judgment = readRelationJudgment(answer.answers?.q0000);
       if (!judgment) errors.push({ comparisonId: comparison.id, code: "unusable-answer" });
     } catch { errors.push({ comparisonId: comparison.id, code: "request-failed" }); }
-    if (judgment && ledger) ledger.put(key, { judgment, comparisonId: comparison.id, target: comparison.target.path, model: client.model, questionDigest });
+    if (judgment && ledger) ledger.put(key, { judgment, comparisonId: comparison.id, target: comparison.target.path, model, questionDigest });
     candidates.push(candidate(comparison, judgment, question));
   }
   let changed = false;
   try { if (snapshotCheck) changed = !await snapshotCheck(); } catch { changed = true; }
-  return assemble(input, candidates, client.servedModel ?? (reused ? client.model : null), { requests: Math.max(0, client.spent.calls - before.calls), inputTokens: Math.max(0, client.spent.inputTokens - before.inputTokens), usd: Math.max(0, client.spent.usd - before.usd) }, errors, changed, question, reused);
+  return assemble(input, candidates, client.servedModel ?? (reused ? model : null), { requests: Math.max(0, client.spent.calls - before.calls), inputTokens: Math.max(0, client.spent.inputTokens - before.inputTokens), usd: Math.max(0, client.spent.usd - before.usd) }, errors, changed, question, reused);
 }
 
 /** The report the ledger alone supports, with no request: a comparison it has not answered is `unrecorded`. */
