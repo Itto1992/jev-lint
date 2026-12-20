@@ -69,16 +69,21 @@ export function answeringModel(requested: string | null = null, baseUrl: string 
 }
 class CloudScan implements AskClient {
   private readonly client: AskClient;
-  readonly askSplitting: ReturnType<typeof requestSession>["askSplitting"];
+  readonly session: ReturnType<typeof requestSession>;
 
   constructor(client: AskClient) {
     this.client = client;
-    this.askSplitting = requestSession(client).askSplitting;
+    this.session = requestSession(client);
   }
 
+  get askSplitting() { return this.session.askSplitting; }
   get model() { return this.client.model; }
   get servedModel() { return this.client.servedModel; }
   get spent() { return this.client.spent; }
+}
+
+export function cloudScanRefused(client: AskClient): boolean {
+  return client instanceof CloudScan && client.session.refused;
 }
 
 export function scanSession(client: AskClient): AskClient {

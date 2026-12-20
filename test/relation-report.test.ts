@@ -18,6 +18,7 @@ await testAsync("relation-report: boundary validation rejects forged citations, 
   for (const mutate of [
     (raw: typeof report) => { raw.candidates[0].evidence[0].quote = "Fabricated contract."; },
     (raw: typeof report) => { raw.coverage.answered = 0; },
+    (raw: typeof report) => { Object.assign(raw, { credentialRefused: true }); },
     (raw: typeof report) => { raw.candidates[0].resolution = "documentation"; },
     (raw: typeof report) => { raw.plan.selected = []; },
     (raw: typeof report) => { raw.inputDigest = "0".repeat(64); },

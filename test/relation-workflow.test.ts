@@ -35,29 +35,40 @@ await testAsync("relation-workflow: invalid Cloud routing fails before transmitt
   assert.equal(sent, 0);
 });
 
-await testAsync("relation-workflow: Cloud refusal applies to later context rounds of the same scan", async () => {
+await testAsync("relation-workflow: Cloud refusal keeps completed judgments in the last round and replay", async () => {
   const input = fixture();
   const relation = relationInputOf().relations[0];
   relation.targets[0].quote = input.sources[1].content;
   relation.targets[0].endLine = 2;
   input.relations = [relation, { ...relation, id: "other" }];
-  for (const cloud of [true, false]) {
+  for (const [cloud, refused] of [[true, true], [true, false], [false, true]]) {
+    const stopped = cloud && refused;
     const source = clientOf();
     let requests = 0;
     const client: AskClient = {
       model: cloud ? "google-cloud:gemini-decision-2@lint-project" : "fixture",
       servedModel: null, get spent() { return source.client.spent; },
       async askSplitting(...args) {
-        if (++requests === 2) throw new JevError("refused", { kind: "auth", status: 403 });
+        if (++requests === 2) throw new JevError("blocked", { kind: refused ? "auth" : "other", status: 403 });
         return source.client.askSplitting(...args);
       },
     };
     const workflow = await screenRelationWorkflow(input, { client });
-    assert.equal(workflow.rounds.length, 2);
+    assert.equal(workflow.status, stopped ? "partial" : "complete");
+    assert.equal(workflow.report.coverage.answered, stopped ? 1 : 2);
+    assert.equal(workflow.report.candidates[0].judgment?.choice, stopped ? "insufficient_context" : "supports");
+    assert.equal(workflow.rounds.length, stopped ? 1 : 2);
     assert.equal(workflow.rounds[0].report.coverage.answered, 1);
-    assert.equal(requests, cloud ? 2 : 4);
-    assert.equal(workflow.stopReason, cloud ? "request-failed" : "answered");
-    assert.deepEqual(await parseRelationWorkflow(workflow, input), workflow);
+    assert.equal(requests, stopped ? 2 : 4);
+    assert.equal(workflow.stopReason, stopped ? "request-failed" : "answered");
+    assert.deepEqual(await parseRelationWorkflow(JSON.parse(JSON.stringify(workflow)), input), workflow);
+    if (stopped) {
+      assert.deepEqual(workflow.input, input);
+      const missingRefusal = JSON.parse(JSON.stringify(workflow));
+      delete missingRefusal.report.credentialRefused;
+      delete missingRefusal.rounds[0].report.credentialRefused;
+      await assert.rejects(parseRelationWorkflow(missingRefusal, input), /workflow/);
+    }
   }
 });
 
