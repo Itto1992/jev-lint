@@ -1428,10 +1428,19 @@ labels among those requested. Invalid verdicts are missing, not clamped to
 zero or cached as clean. Cached and recorded verdicts are also checked at the
 gate. An incomplete attribution follow-up keeps the original finding and
 reports an error; only a complete set of usable negative answers can retract it.
-If Google Cloud rejects the credential, each change finding whose instruction
-check was interrupted or skipped includes a reminder in `nextCheck`. Restore
-access and rerun with `--force` (`force: true` in JavaScript) to bypass cached
-verdicts. These findings still count toward the configured threshold.
+
+For Google Cloud, the verdict cache also stores completed instruction checks.
+A later run applies the current threshold to those answers and requests any
+missing checks. If Google Cloud rejects the credential, each change finding
+still awaiting confirmation appears as a nonblocking advisory with recovery
+steps in `nextCheck`. Confirmed violations still count toward the threshold.
+Restore access and rerun to complete the checks. Use `--force`
+(`force: true` in JavaScript) to refresh all verdicts.
+
+For Cloud change findings, `--record` includes the instruction scores.
+`replay` applies the selected threshold to those scores. If a change crosses
+the threshold and its instruction check was skipped or interrupted by a
+credential refusal, replay counts it as missing.
 
 These checks do not detect an attacker-influenced answer that fits the schema.
 Reviewed content can contain instructions intended to manipulate the model;

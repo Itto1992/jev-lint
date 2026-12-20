@@ -732,6 +732,7 @@ export interface Finding {
    * is retracted rather than printed, so this is never empty.
    */
   violates?: Array<{ file: string; line: number; breadcrumb: string; body: string; value: number }>;
+  instructionScores?: number[] | null;
 }
 
 export interface GateStats {
@@ -783,6 +784,7 @@ export interface GateResult {
 
 export interface CacheEntry {
   value: number;
+  attribution?: { digest: string; values: number[] };
   confidence: number | null;
   kind: RuleKind;
   rule?: string;

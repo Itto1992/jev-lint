@@ -510,6 +510,47 @@ await testAsync("run: a split refusal keeps completed findings and caches only t
   } finally { rmSync(cwd, { recursive: true, force: true }); }
 });
 
+await testAsync("run: a late split error preserves completed blocking findings and both failures", async () => {
+  const { run } = await import("../src/run.ts");
+  const cwd = mkdtempSync(join(tmpdir(), "jev-late-split-"));
+  try {
+    writeFileSync(join(cwd, "changes.sql"), ["A", "B", "C", "D"].map((name, i) => `-- name: ${name} :one\nSELECT ${i};\n`).join(""));
+    writeFileSync(join(cwd, "other.sql"), "-- name: Sibling :one\nSELECT 99;\n");
+    for (const status of [503, 429, 200]) {
+      let dispatch!: () => void;
+      const sent = new Promise<void>(resolve => { dispatch = resolve; });
+      let pages = 0;
+      const client = new Jev({ apiKey: randomUUID(), baseUrl: "https://proxy.example.org", fetch: async (_, init) => {
+        const raw = String(init?.body);
+        const ids = Object.keys(JSON.parse(raw).questions);
+        if (raw.includes("SELECT 99")) {
+          await sent;
+          return new Response(null, { status: 401 });
+        }
+        if (ids.length > 1) return new Response("max_tokens_exceeded", { status: 400 });
+        if (++pages === 4) {
+          dispatch();
+          await new Promise<void>(resolve => setImmediate(resolve));
+          return new Response("{", { status });
+        }
+        return Response.json({ answers: { [ids[0]]: { type: "noul", noul: 0.95 } }, usage: { input_tokens: 10 } });
+      } });
+      const options = { cwd, rules: [blockRule({ severity: "error" })], paths: ["changes.sql", "other.sql"],
+        cachePath: join(cwd, `cache-${status}`), client, concurrency: 2 };
+      const result = await run(options);
+      assert.equal(result.errors?.length, 2);
+      assert.ok(result.errors!.some(e => /401/.test(e.error) && e.subjects === 1));
+      assert.ok(result.errors!.some(e => (status === 200 ? /JSON/.test(e.error) : e.error.includes(`HTTP ${status}`)) && e.subjects === 1));
+      assert.equal(result.stats.reported, 3);
+      assert.equal(result.stats.missing, 2);
+      assert.ok(blocks(result.findings, "error"));
+      assert.equal(result.spent.inputTokens, 30);
+      assert.equal(pages, 4);
+      assert.equal((await run({ ...options, dryRun: true })).cachedCount, 3);
+    }
+  } finally { rmSync(cwd, { recursive: true, force: true }); }
+});
+
 await testAsync("run: a split refusal counts unusable and unanswered verdicts together", async () => {
   const { run } = await import("../src/run.ts");
   const cwd = mkdtempSync(join(tmpdir(), "jev-missing-"));
@@ -993,6 +1034,71 @@ await testAsync("run: a refusal still lets an empty instruction list retract a c
   } finally { rmSync(cwd, { recursive: true, force: true }); }
 });
 
+await testAsync("run: Cloud replays complete instruction evidence at a new threshold without another request", async () => {
+  const { run } = await import("../src/run.ts");
+  const cwd = changeFixture();
+  const restore = stubCloudLogin(cwd);
+  try {
+    let verdicts = 0, checks = 0;
+    const client = new Gemini({ cloudProject: "lint-project", model: "gemini-decision-2", fetch: async (_, init) => {
+      const questions = JSON.parse(String(init?.body)).questions;
+      const directive = "instruction" in JSON.parse(questions.q0.instructions);
+      if (directive) checks++;
+      else verdicts++;
+      const answers = Object.fromEntries(Object.keys(questions).map((id, i) => [id,
+        { type: "noul", noul: directive ? (i === 0 ? 0.65 : 0.1) : 0.95 }]));
+      return Response.json({ answers, usage: { total_input_tokens: 10, total_output_tokens: 0 } });
+    } });
+    const rule = changeRule({ severity: "error" });
+    const options = { cwd, rules: [rule], paths: [], commits: { range: "HEAD" }, client };
+    for (const strictCache of [null, { namespace: "one", repository: "org/repo", endpoint: client.endpointIdentity, model: client.model }]) {
+      checks = 0;
+      verdicts = 0;
+      const opts = { ...options, cachePath: join(cwd, strictCache ? "strict" : "standard"), strictCache };
+      const first = await run(opts);
+      assert.ok(blocks(first.findings, "error"));
+      assert.equal(first.findings[0]?.violates?.length, 1);
+      const warm = await run(opts);
+      assert.equal(warm.cachedCount, 1);
+      assert.deepEqual(warm.findings, first.findings);
+      const raised = await run({ ...opts, cutoffs: { [rule.id]: 0.8 } });
+      assert.equal(raised.stats.reported, 0);
+      assert.equal(checks, 1);
+      assert.equal(verdicts, 1);
+      await run({ ...opts, force: true });
+      assert.equal(checks, 2);
+      assert.equal(verdicts, 2);
+    }
+  } finally { restore(); rmSync(cwd, { recursive: true, force: true }); }
+});
+
+await testAsync("run: Cloud rechecks stale, incomplete or invalid cached directive scores", async () => {
+  const { run } = await import("../src/run.ts");
+  const cwd = changeFixture();
+  try {
+    const client = fakeClient(() => 0.95);
+    client.model = "google-cloud:gemini-decision-2@lint-project";
+    const cachePath = join(cwd, "verdicts");
+    const options = { cwd, rules: [changeRule({ severity: "error" })], paths: [], commits: { range: "HEAD" }, client, cachePath };
+    const first = await run(options);
+    const key = first.subjects[0]!.key!;
+    const seed = Cache.load(cachePath).entries.get(key)!;
+    const digest = seed.attribution!.digest;
+    for (const attribution of [undefined, { digest: "stale", values: [0, 0] }, { digest, values: [0] }, { digest, values: [-1, 0] }]) {
+      const cache = Cache.load(cachePath);
+      cache.set(key, seed, { ...seed, attribution });
+      assert.ok(cache.save());
+      client.asked.length = 0;
+      const result = await run(options);
+      assert.equal(result.cachedCount, 1);
+      assert.equal(client.asked.length, 2);
+      assert.ok(client.asked.every(q => isDirectiveQuestion(q as { instructions: Record<string, unknown> })));
+      assert.ok(blocks(result.findings, "error"));
+      assert.equal(result.findings[0]?.violates?.length, 2);
+    }
+  } finally { rmSync(cwd, { recursive: true, force: true }); }
+});
+
 await testAsync("run: independent attribution jobs can retract unrelated findings unless Cloud credentials were refused", async () => {
   const { run } = await import("../src/run.ts");
   const cwd = tempRepo([
@@ -1042,6 +1148,8 @@ await testAsync("run: independent attribution jobs can retract unrelated finding
       for (const output of [formatGithub(result), formatPretty(result), formatJson(result)]) {
         assert.equal(output.match(/instruction check is incomplete/gi)?.length ?? 0, incomplete);
       }
+      assert.equal(result.stats.advisories ?? 0, incomplete);
+      assert.equal(blocks(result.findings, null), kept > incomplete);
       for (const finding of result.findings) {
         assert.match(finding.nextCheck!, /Inspect the diff/);
         if (finding.violates?.length || incomplete === 0) assert.equal(finding.nextCheck, "Inspect the diff.");

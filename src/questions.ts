@@ -192,6 +192,10 @@ function inRange(value: unknown, maximum: number): value is number {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= maximum;
 }
 
+export function validInstructionScores(scores: unknown): scores is number[] {
+  return Array.isArray(scores) && scores.every(score => inRange(score, 1));
+}
+
 function validProbabilities(value: unknown): boolean {
   return value == null || (isRecord(value) && Object.values(value).every((p) => inRange(p, 1)));
 }

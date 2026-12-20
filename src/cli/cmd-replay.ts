@@ -3,9 +3,10 @@
  */
 import { readFileSync } from "node:fs";
 import { gapReport } from "../calibrate.ts";
-import { gate, blocks } from "../gate.ts";
+import { decide, collect, blocks } from "../gate.ts";
+import { validInstructionScores } from "../questions.ts";
 import { formatPretty, formatJson, formatGithub, formatGaps } from "../report.ts";
-import type { Finding, Rule, Subject } from "../types.ts";
+import type { Answer, Finding, Rule, Subject } from "../types.ts";
 import type { Options, Log } from "./args.ts";
 import { emitFits, mergeRuns } from "./cmd-calibrate.ts";
 import { formatSarif } from "../sarif.ts";
@@ -73,7 +74,20 @@ export function cmdReplay(opts: Options, out: Log, log: Log): number {
   }));
 
   const cutoffs = { ...(record.cutoffs ?? {}), ...opts.at };
-  const gated = gate(results, { cutoffs, unsureBelow: opts.unsureBelow ?? record.unsureBelow, loose: opts.loose });
+  const options = { cutoffs, unsureBelow: opts.unsureBelow ?? record.unsureBelow, loose: opts.loose };
+  const all = results.map(({ subject, answer }: { subject: Subject; answer: Answer | null }, i: number) => {
+    const finding = decide(subject, answer, options);
+    const scores = record.answers[i].instructionScores;
+    if (!finding.reported || subject.rule.subject !== "change" || scores === undefined) return finding;
+    if (!validInstructionScores(scores)) return decide(subject, null, options);
+    if (!scores.some(value => value >= finding.at)) {
+      finding.reported = false;
+      finding.messageId = "review";
+      delete finding.nextCheck;
+    }
+    return finding;
+  });
+  const gated = collect(all, options);
   const exit = blocks(gated.findings, opts.failOn) ? 1 : gated.stats.missing > 0 ? 3 : 0;
   const result = {
     ...gated,

@@ -249,13 +249,13 @@ class InterruptedRetry extends Error {
   }
 }
 
-class SplitRefusal extends JevError {
-  readonly refusal: JevError;
+class SplitFailure extends JevError {
   readonly completed: SystemOneResponse;
 
-  constructor(refusal: JevError, completed: SystemOneResponse) {
-    super(refusal.message, { kind: "auth", status: refusal.status, cause: refusal });
-    this.refusal = refusal;
+  constructor(cause: unknown, completed: SystemOneResponse) {
+    super(cause instanceof Error ? cause.message : "Split request failed", {
+      cause, ...(cause instanceof JevError && { kind: cause.kind, status: cause.status }),
+    });
     this.completed = completed;
   }
 }
@@ -290,21 +290,26 @@ export function requestSession(client: AskClient) {
     },
   };
   sessions.set(refusal.signal, session);
+  async function askBatch(state: unknown, questions: Record<string, Question>): Promise<{ response: SystemOneResponse; failure?: SplitFailure }> {
+    session.stopped.throwIfAborted();
+    try {
+      return { response: await client.askSplitting(state, questions, refusal.signal) };
+    } catch (error) {
+      if (error instanceof InterruptedRetry) throw error.cause;
+      const reason = error instanceof SplitFailure ? error.cause : error;
+      if (reason instanceof JevError && reason.kind === "auth") session.stop(reason);
+      if (error instanceof SplitFailure) return { response: error.completed, failure: error };
+      throw error;
+    }
+  }
   return {
     get refused() { return session.stopped.aborted; },
+    askBatch,
     async askSplitting(state: unknown, questions: Record<string, Question>): Promise<SystemOneResponse & { refusal?: JevError }> {
-      session.stopped.throwIfAborted();
-      try {
-        return await client.askSplitting(state, questions, refusal.signal);
-      } catch (error) {
-        if (error instanceof InterruptedRetry) throw error.cause;
-        if (error instanceof SplitRefusal) {
-          session.stop(error.refusal);
-          return { ...error.completed, refusal: error.refusal };
-        }
-        if (error instanceof JevError && error.kind === "auth") session.stop(error);
-        throw error;
-      }
+      const { response, failure } = await askBatch(state, questions);
+      if (!failure) return response;
+      if (failure.cause instanceof JevError && failure.cause.kind === "auth") return { ...response, refusal: failure.cause };
+      throw failure.cause;
     },
   };
 }
@@ -660,10 +665,10 @@ export class Jev implements AskClient {
         stopped?.throwIfAborted();
         collect(await this.askSplitting(state, Object.fromEntries(entries.slice(i, i + size)), untilRefused));
       } catch (error) {
-        if (error instanceof SplitRefusal) collect(error.completed);
-        const refusal = error instanceof SplitRefusal || error instanceof InterruptedRetry ? error.refusal : error;
-        if (!completed || !(refusal instanceof JevError) || refusal.kind !== "auth") throw error;
-        throw new SplitRefusal(refusal, merged);
+        if (error instanceof SplitFailure) collect(error.completed);
+        const cause = error instanceof SplitFailure ? error.cause : error instanceof InterruptedRetry ? error.refusal : error;
+        if (!completed || (!stopped?.aborted && !(cause instanceof JevError && cause.kind === "auth"))) throw error;
+        throw new SplitFailure(cause, merged);
       }
     }
     return merged;
