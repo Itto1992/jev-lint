@@ -1549,12 +1549,18 @@ required for `.vibe` files, as with MoonBit. See
 [the dogfood report](internal/dogfood-vibe-lang-2026-09-24.md) for the measured
 coverage and current blind spots.
 
+### Default Jev verdict cache
+
 The verdict cache is the ledger directory `.jev-lint/verdicts/`, relative to
 the config's directory, and is meant to be committed: a run over the same
 commit answers from it, and CI lints from it with no API key. It is trusted
 input -- anything that can add a file to it can silence a rule or invent a
-finding. A run that answers from it writes nothing. Each save appends a new
-file, so two branches that both learned something merge without a conflict. See [Judgment ledgers](#judgment-ledgers).
+finding. A run that answers from it writes nothing; a run that learns adds one
+file of what it learned, so two branches that both learned something merge
+without a conflict. See [Judgment ledgers](#judgment-ledgers).
+
+Google Cloud uses a project-specific directory. A Cloud change check can
+append two files, one for primary verdicts and one for instruction answers.
 
 `JEV_LINT_CACHE` selects a verdict cache for the current environment. The
 priority is `--cache` / `-c`, then a non-empty `JEV_LINT_CACHE`, then the
