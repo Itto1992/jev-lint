@@ -18,7 +18,7 @@ import { isAbsolute, join } from "node:path";
 import { JevError, mapLimit, requestSession, DEFAULT_CONCURRENCY, type AskClient } from "./jev.ts";
 import { createLibraryClient, createModelClient, isGoogleSelection, modelCachePath, modelRules } from "./model.ts";
 import { resolveModel } from "./config.ts";
-import { isCloudModel } from "./google-cloud.ts";
+import { assertCloudCacheModel, isCloudModel } from "./google-cloud.ts";
 import { runAstGrep, buildSymbols, astGrepRuleId, ruleLanguages } from "./scan.ts";
 import { resolveSubject, widenCommentCapture } from "./state.ts";
 import { buildExplainQuestion, questionId, readAnswer, readChoice } from "./questions.ts";
@@ -409,12 +409,17 @@ export async function run({
   const passes = Number.isInteger(retry) && retry > 0 ? retry : 1;
   const policy = policyRef === null ? null : resolvePolicySource(cwd, policyRef);
   if (strictCache && [strictCache.namespace, strictCache.repository, strictCache.endpoint, strictCache.model].some((v) => !v?.trim())) throw new Error("strict cache needs a tenant, repository, endpoint and model");
-  const scope = strictCache ? { ...strictCache, policyDigest: policy?.digest ?? strictCache.policyDigest ?? "" } : null;
+  const identity = client?.model ?? null;
+  const cloudModel = isCloudModel(identity) ? identity : null;
+  const cloud = cloudModel !== null;
+  const scope = strictCache ? { ...strictCache, policyDigest: policy?.digest ?? strictCache.policyDigest ?? "",
+    ...(cloud && { cloudModel }) } : null;
   // A cached answer reproduces itself, so reproduction testing cannot use the
   // cache. Bypassed rather than merely ignored on read: writing one pass's
   // answer while deciding on the mean of several would leave the cache holding
   // a verdict the report never used.
   const persistTo = passes === 1 ? cachePath : null;
+  if (persistTo && cloud) assertCloudCacheModel(cloudModel);
 
   const collected = commits
     ? collectCommits(rules, commits.range, cwd, commits.label, commits.squash, commits.staged, policy)
@@ -422,8 +427,7 @@ export async function run({
   const { subjects, symbols, sources, tests, stderr, skippedByDiff, excluded, undeclared, duplicateGrammars, ignored, unpaired } = collected;
   const commitStats = commits && "commits" in collected ? (collected as { commits: RunResult["commits"] }).commits : undefined;
 
-  const cloud = isCloudModel(client?.model);
-  const cache = persistTo ? Cache.load(persistTo, client?.model) : new Cache(null);
+  const cache = persistTo ? Cache.load(persistTo, cloudModel) : new Cache(null);
   if (cloud && cache.unstable && !dryRun && subjects.length) throw new Error(cache.loadError!);
   // Under `auto` the axis is decided per rule, and the axis is part of what
   // the model saw -- so the cache key needs the axis this subject actually
@@ -448,21 +452,17 @@ export async function run({
     if (!s.commit) return s.text;
     if (cloud && s.instructions) {
       const { files, stat, diff, truncated } = s.commit;
-      return JSON.stringify({ model: client?.model, files, stat, diff, truncated, instructions: s.instructions, policy: policy?.digest });
+      return JSON.stringify({ files, stat, diff, truncated, instructions: s.instructions, policy: policy?.digest });
     }
     return policy ? JSON.stringify({ text: s.text, diff: s.commit.diff, policy: policy.digest }) : `${s.text}\u0000${s.commit.diff}`;
   };
+  const ordinaryKey = (s: Subject, arm = s.arm) => verdictKey(
+    s.rule, arm, verdictText(s), effectiveAxis(s), s.promoted ? (s.matchText ?? null) : null,
+    contextKey(s, arm, evidence(s)), s.captured, cloudModel,
+  );
   const keyed = subjects.map((s) => ({
     ...s,
-    key: strictCache ? JSON.stringify([s.rule.languageDir, s.rule.id, s.file, s.line, s.endLine, s.text, s.captured]) : verdictKey(
-      s.rule,
-      s.arm,
-      verdictText(s),
-      effectiveAxis(s),
-      s.promoted ? (s.matchText ?? null) : null,
-      contextKey(s, s.arm, evidence(s)),
-      s.captured,
-    ),
+    key: strictCache ? JSON.stringify([s.rule.languageDir, s.rule.id, s.file, s.line, s.endLine, s.text, s.captured]) : ordinaryKey(s),
   }));
 
   // Identical subject text under the same rule draft is one question however
@@ -477,7 +477,7 @@ export async function run({
     if (!cloud || s.rule.subject !== "change" || !instructions) return cache.get(key, s.rule.kind);
     return cache.get(key, s.rule.kind, () => {
       const checks = directiveQuestions(splitDirectives(instructions.docs), s.id);
-      const check = { digest: attributionDigest(client!.model, key, checks), count: checks.length,
+      const check = { digest: attributionDigest(cloudModel, key, checks), count: checks.length,
         cutoff: cutoffFor(s.rule, cutoffs), maxScore: scaleOf(s.rule) };
       competing.set(identify(s), { key, check });
       return check;
@@ -611,7 +611,7 @@ export async function run({
         const storeKey =
           scope ? strictVerdictKey(batch, s, scope) : batch.arm === s.arm
             ? s.key!
-            : verdictKey(s.rule, batch.arm, s.text, effectiveAxis(s), s.promoted ? (s.matchText ?? null) : null, contextKey(s, batch.arm, evidence(s)), s.captured);
+            : ordinaryKey(s, batch.arm);
         cache.set(storeKey, answer, {
           ...(cloud && s.rule.subject === "change" && instructionSet),
           rule: s.rule.id,
@@ -650,7 +650,7 @@ export async function run({
     const attribution = requests.refused || cloud ? () => requests : () => requestSession(jev);
     const changes = (cloud || requests.refused) && !scope && results.some(r => r.cached && r.subject.rule.subject === "change")
       ? planFor((cloud ? [...wanted.values()].map(group => group[0]!) : keyed).filter(s => s.rule.subject === "change")) : batches;
-    const evidence = cloud ? { model: jev.model, cache, scope, force, wanted, gateOptions } : null;
+    const evidence = cloud ? { model: cloudModel, cache, scope, force, wanted, gateOptions } : null;
     for (const candidates of [gated.findings, forReplay]) {
       if (candidates.length) await attributeFindings(candidates, changes, attribution, reportFailure, evidence);
     }

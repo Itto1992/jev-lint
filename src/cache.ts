@@ -118,6 +118,7 @@ export function verdictKey(
   matchText: string | null = null,
   context: string | null = null,
   captured: Record<string, string> | null = null,
+  cloudModel: string | null = null,
 ): string {
   // `group` is in the key because it changes what the model saw. The same
   // subject at the same arm sits next to its own file's other matches under
@@ -144,8 +145,9 @@ export function verdictKey(
   // question -- the comment is the claim -- and keyed on the declaration's
   // text alone it kept the old verdict through every run.
   const captures = captured ? Object.keys(captured).sort().map((k) => `${k}=${captured[k]}`).join("\u0000") : "";
+  const schema = cloudModel ? JSON.stringify([CLOUD_CACHE_SCHEMA, cloudModel]) : CACHE_SCHEMA;
   return createHash("sha256")
-    .update([CACHE_SCHEMA, rule.id, ruleTextHash(rule), arm, group, subjectText, matchText ?? "", context ?? "", captures].join("\n"))
+    .update([schema, rule.id, ruleTextHash(rule), arm, group, subjectText, matchText ?? "", context ?? "", captures].join("\n"))
     .digest("hex")
     .slice(0, 24);
 }

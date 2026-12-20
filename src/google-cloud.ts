@@ -11,8 +11,10 @@ export const CLOUD_SETUP = "Install gcloud and run gcloud auth application-defau
 
 export { isCloudModel } from "./jev.ts";
 
+const PROJECT_ID = /^[a-z][a-z0-9-]{4,28}[a-z0-9]$/;
+
 export function cloudProject(project = fromEnv(["JEV_LINT_GOOGLE_CLOUD_PROJECT"])): string {
-  if (!project || !/^[a-z][a-z0-9-]{4,28}[a-z0-9]$/.test(project)) {
+  if (!project || !PROJECT_ID.test(project)) {
     throw new Error("Set JEV_LINT_GOOGLE_CLOUD_PROJECT to a Google Cloud project ID");
   }
   return project;
@@ -24,6 +26,13 @@ export function cloudEndpoint(project: string): string {
 
 export function cloudModelIdentity(project: string): string {
   return `google-cloud:${CLOUD_MODEL}@${project}`;
+}
+
+export function assertCloudCacheModel(model: string): void {
+  const project = model.slice(model.lastIndexOf("@") + 1);
+  if (!PROJECT_ID.test(project) || model !== cloudModelIdentity(project)) {
+    throw new Error(`Cached Google Cloud clients need a project ID in client.model (google-cloud:${CLOUD_MODEL}@project-id)`);
+  }
 }
 
 function gcloudPath(): string {

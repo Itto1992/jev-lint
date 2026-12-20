@@ -155,6 +155,55 @@ await testAsync("run: Google Cloud uses Decision 2 through ADC and rejects expli
   }
 });
 
+for (const strictCache of [null, { namespace: "team", repository: "org/repo", endpoint: "global", model: "pinned" }]) {
+  await testAsync(`run: explicit Cloud clients sharing a ${strictCache ? "strict" : "regular"} cache keep each project's verdicts`, async () => {
+    const { run } = await import("../src/run.ts");
+    const { Ledger } = await import("../src/ledger.ts");
+    const { CLOUD_CACHE_SCHEMA, readCacheEntry } = await import("../src/cache.ts");
+    const cwd = mkdtempSync(join(tmpdir(), "jev-projects-")), restore = stubCloudLogin(cwd);
+    try {
+      writeFileSync(join(cwd, "a.sql"), "-- name: A :one\nSELECT 1;\n");
+      const cachePath = join(cwd, "shared");
+      const opts = { cwd, paths: ["a.sql"], rules: [blockRule({ severity: "error" })], cachePath, strictCache };
+      const projects: string[] = [];
+      const check = (cloudProject: string) => run({ ...opts, client: new Gemini({
+        model: "gemini-decision-2", cloudProject, fetch: async url => {
+          const project = String(url).match(/\/projects\/([^/]+)\//)?.[1] ?? "";
+          projects.push(project);
+          return Response.json({ answers: { q0: { type: "noul", noul: project === "project-alpha" ? 0.1 : 0.9 } },
+            usage: { total_input_tokens: 10, total_output_tokens: 0 } });
+        },
+      }) });
+      const alpha = await check("project-alpha");
+      assert.equal(alpha.stats.missing, 0);
+      assert.equal(alpha.stats.reported, 0);
+      const bravo = await check("project-bravo");
+      assert.ok(blocks(bravo.findings, "error"));
+      Ledger.load(cachePath, CLOUD_CACHE_SCHEMA, readCacheEntry).compact();
+      for (const [project, expected] of [["project-alpha", alpha], ["project-bravo", bravo]] as const) {
+        const warm = await check(project);
+        assert.equal(warm.cachedCount, 1);
+        assert.deepEqual(warm.findings, expected.findings);
+      }
+      assert.deepEqual(projects, ["project-alpha", "project-bravo"]);
+    } finally { restore(); rmSync(cwd, { recursive: true, force: true }); }
+  });
+}
+
+await testAsync("run: custom Cloud clients need a project identity to persist verdicts", async () => {
+  const { run } = await import("../src/run.ts");
+  const cwd = mkdtempSync(join(tmpdir(), "jev-project-"));
+  try {
+    writeFileSync(join(cwd, "a.sql"), "-- name: A :one\nSELECT 1;\n");
+    const client = fakeClient(() => 0.9);
+    client.model = "google-cloud:gemini-decision-2";
+    const opts = { cwd, paths: ["a.sql"], rules: [blockRule()], client };
+    await assert.rejects(run({ ...opts, cachePath: join(cwd, "shared") }), /project/i);
+    assert.equal(client.spent.calls, 0);
+    assert.equal((await run(opts)).stats.reported, 1);
+  } finally { rmSync(cwd, { recursive: true, force: true }); }
+});
+
 await testAsync("run: `exclude` keeps a path under the roots out of the subjects, and says how many", async () => {
   // This repository's suite was one file, named in the config so that
   // test/fixtures -- planted defects for the cookbook test -- stayed out.

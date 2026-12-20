@@ -81,6 +81,8 @@ The workflow uses `jev-lint-relation-workflow-2` with `credentialRefused: true`
 and `stopReason: "request-failed"`. Other workflows use `jev-lint-relation-workflow-1`.
 The current reader replays both versions. Each round's `jev-lint-relations-1`
 report remains independently readable with the original report API.
+Before rolling back, keep a copy of the producing version of `jev-lint`
+to validate the complete history and stop reason of a version 2 workflow.
 
 The result retains the final input/report, every round's exact input/report,
 added context, stop reason and retrieval omissions. `parseRelationWorkflow`

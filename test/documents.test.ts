@@ -151,6 +151,17 @@ await testAsync("documents: a Cloud selector routes excerpts only to the selecte
   } finally { restore(); f.close(); }
 });
 
+await testAsync("documents: custom Cloud clients need a project identity to persist judgments", async () => {
+  const f = fixture();
+  try {
+    const input = prepareDocuments(f.manifest, { cwd: f.cwd });
+    const client = clientOf("supports", undefined, "google-cloud:gemini-decision-2");
+    const ledger = loadDocumentLedger(join(f.cwd, "judgments"), client.model);
+    await assert.rejects(scanDocuments(input, { client, ledger }), /project/i);
+    assert.equal(ledger.pendingCount, 0);
+  } finally { f.close(); }
+});
+
 await testAsync("documents: independent comparisons still produce judgments after a non-Cloud refusal", async () => {
   const f = fixture();
   try {
