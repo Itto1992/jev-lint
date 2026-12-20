@@ -212,8 +212,6 @@ export class Cache {
       value: answer.value,
       confidence: answer.confidence ?? null,
       kind: answer.kind,
-      // Provenance is for humans reading the file and for `jev-lint gaps`;
-      // nothing keys on it.
       ...provenance,
       at,
     };
@@ -245,7 +243,14 @@ export class Cache {
       const ledger = this.ledger ?? Ledger.load(this.path, CACHE_SCHEMA, readCacheEntry);
       this.ledger = ledger;
       // A key the ledger cannot hold is one lost verdict, not a lost save.
-      for (const [key, entry] of this.pending) { try { ledger.put(key, entry, entry.at); } catch { /* skipped */ } }
+      for (const [key, entry] of this.pending) {
+        const previous = ledger.get(key);
+        if (typeof previous?.at === "string" && entry.at && (entry.attribution || previous.attribution)) {
+          const last = Date.parse(previous.at);
+          if (Date.parse(entry.at) <= last) entry.at = new Date(last + 1).toISOString();
+        }
+        try { ledger.put(key, entry, entry.at); } catch { /* skipped */ }
+      }
       ledger.flush({ model });
       this.pending.clear();
       return true;

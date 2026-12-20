@@ -2,10 +2,36 @@ import { strict as assert } from "node:assert";
 import { mkdtempSync, writeFileSync, rmSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Cache, verdictKey, contextKey } from "../src/cache.ts";
+import { Cache, CACHE_SCHEMA, readCacheEntry, verdictKey, contextKey } from "../src/cache.ts";
+import { Ledger } from "../src/ledger.ts";
 import type { Answer, StateArm } from "../src/types.ts";
 import { scoreRule, subjectOf, answer } from "./builders.ts";
 import { test } from "./harness.ts";
+
+test("cache: stale compaction cannot hide newer instruction evidence after a clock rollback", () => {
+  const dir = mkdtempSync(join(tmpdir(), "jev-stale-"));
+  try {
+    const load = () => Ledger.load(dir, CACHE_SCHEMA, readCacheEntry);
+    const initial = load();
+    const at = "2099-01-01T00:00:00.000Z";
+    initial.put("item", { value: 0.93, confidence: null, kind: "noul", at }, at);
+    initial.flush();
+    for (const values of [[0.9, null], [0.9, 0.1]]) {
+      const stale = load();
+      const cache = Cache.load(dir);
+      cache.setAttribution("item", "context", values);
+      assert.ok(cache.save());
+      stale.compact();
+      assert.deepEqual(Cache.load(dir).getAttribution("item", "context", 2), values);
+    }
+    const fresh = Cache.load(dir);
+    fresh.set("item", { value: 0.1, confidence: null, kind: "noul" });
+    assert.ok(fresh.save());
+    const updated = Cache.load(dir);
+    assert.equal(updated.get("item", "noul")?.value, 0.1);
+    assert.equal(updated.getAttribution("item", "context", 2), null);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
 
 test("cache: on an arm that shows context, identical text in different contexts is two questions", () => {
   // Found by two candidate rules at once: a `logger.info("cache hit")` in
