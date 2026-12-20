@@ -1583,18 +1583,16 @@ for (const file of ["package.json", "dist/cli.js"]) {
   });
 }
 
-await testAsync("config: Cloud approval covers the native ast-grep and its resolver when install scripts are disabled", async () => {
+test("config: Cloud approval verifies the GNU ast-grep runtime and rejects its musl fallback", () => {
   const here = process.cwd(), dir = mkdtempSync(join(tmpdir(), "jev-native-"));
   try {
     process.chdir(dir);
     execFileSync("git", ["init", "-q"]);
     localCli();
     const wrapper = "node_modules/jev-lint/node_modules/@ast-grep/cli";
-    const manifest = JSON.parse(readFileSync(new URL(import.meta.resolve("@ast-grep/cli/package.json")), "utf8"));
-    const target = Object.keys(manifest.optionalDependencies).find(name => name.startsWith(`@ast-grep/cli-${process.platform}-${process.arch}`));
-    assert.ok(target);
+    const target = "@ast-grep/cli-linux-x64-gnu";
     const platform = join("node_modules", target), libc = "node_modules/detect-libc";
-    const native = join(platform, process.platform === "win32" ? "ast-grep.exe" : "ast-grep");
+    const native = join(platform, "ast-grep");
     const resolver = join(libc, "index.js");
     mkdirSync(platform, { recursive: true });
     mkdirSync(libc, { recursive: true });
@@ -1604,19 +1602,32 @@ await testAsync("config: Cloud approval covers the native ast-grep and its resol
     writeFileSync(join(libc, "package.json"), '{"name":"detect-libc","main":"index.js"}');
     writeFileSync(resolver, 'throw new Error("do not load dependencies during verification")');
     writeFileSync(native, "first", { mode: 0o755 });
-    const approve = () => runInit(["init", "--pre-commit", "--cloud-hook", "--force"]);
-    const hook = () => spawnSync("git", ["hook", "run", "pre-commit"], {
-      env: { ...process.env, JEV_LINT_GOOGLE_CLOUD_PROJECT: "lint-project" },
-    }).status;
+    writeFileSync("linux.cjs", `
+Object.defineProperty(process, "platform", { value: "linux" });
+Object.defineProperty(process, "arch", { value: "x64" });
+process.report.getReport = () => ({ header: process.env.TEST_LIBC === "glibc" ? { glibcVersionRuntime: "2.36" } : {} });
+`);
+    const env = (libc: string) => ({ ...process.env, NODE_OPTIONS: "--require=./linux.cjs", TEST_LIBC: libc,
+      JEV_LINT_GOOGLE_CLOUD_PROJECT: "lint-project" });
+    const approve = (family = "glibc") => spawnSync(process.execPath, ["--experimental-strip-types", join(here, "src/cli.ts"),
+      "init", "--pre-commit", "--cloud-hook", "--force"], { env: env(family) }).status;
+    const hook = (family = "glibc") => spawnSync("git", ["hook", "run", "pre-commit"], { env: env(family) }).status;
     for (const file of [native, resolver]) {
-      assert.equal((await approve()).code, 0);
+      assert.equal(approve(), 0);
       assert.equal(hook(), 1);
       writeFileSync(file, "changed");
       assert.equal(hook(), 2);
       rmSync(file);
-      assert.equal((await approve()).code, 2);
+      assert.equal(approve(), 2);
       writeFileSync(file, "restored", { mode: 0o755 });
     }
+    const fallback = join(wrapper, "../target/release");
+    mkdirSync(fallback, { recursive: true });
+    writeFileSync(join(fallback, "ast-grep"), "fallback", { mode: 0o755 });
+    assert.equal(approve(), 0);
+    assert.equal(hook(), 1);
+    assert.equal(hook("musl"), 2, "an approved GNU launcher must not start a musl fallback");
+    assert.equal(approve("musl"), 2, "the GNU package cannot authorize a musl fallback");
   } finally { process.chdir(here); rmSync(dir, { recursive: true, force: true }); }
 });
 
