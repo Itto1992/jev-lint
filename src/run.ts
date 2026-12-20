@@ -888,6 +888,7 @@ async function attributeFindings(
   interface Asked {
     subject: Subject;
     matches: Finding[];
+    score: number;
     directives: Directive[];
     values: InstructionScores;
     cacheKey?: string;
@@ -927,10 +928,19 @@ async function attributeFindings(
     for (const subject of batch.subjects) {
       if (subject.rule.subject !== "change" || !subject.instructions) continue;
       const twins = cloud?.wanted.get(subject.key!) ?? [subject];
-      const matches = twins.map(s => byIdentity.get(identify(s))).filter(f => f !== undefined);
-      if (!matches.length) continue;
+      const byScore = new Map<number, Finding[]>();
+      for (const twin of twins) {
+        const finding = byIdentity.get(identify(twin));
+        if (finding?.value == null) continue;
+        const matches = byScore.get(finding.value) ?? [];
+        matches.push(finding);
+        byScore.set(finding.value, matches);
+      }
+      if (!byScore.size) continue;
       const directives = splitDirectives(subject.instructions.docs);
-      asked.push({ subject, matches, directives, values: directives.map(() => null) });
+      for (const [score, matches] of byScore) {
+        asked.push({ subject, score, matches, directives, values: directives.map(() => null) });
+      }
     }
     if (asked.length > 0) jobs.push({ batch, asked });
   }
@@ -944,7 +954,7 @@ async function attributeFindings(
       if (cloud?.cache.path && subject.key && checks.length) {
         item.cacheKey = cloud.scope ? strictVerdictKey(batch, subject, cloud.scope) : subject.key;
         item.digest = attributionDigest(cloud.model, item.cacheKey, checks);
-        const cached = !cloud.force && cloud.cache.getAttribution(item.cacheKey, item.digest, checks.length, item.matches[0].value!);
+        const cached = !cloud.force && cloud.cache.getAttribution(item.cacheKey, item.digest, checks.length, item.score);
         if (cached) item.values = [...cached];
       }
       if (!item.values.includes(null)) {
@@ -981,7 +991,7 @@ async function attributeFindings(
         values[i] = answer.value;
         updated = true;
       }
-      if (updated && cacheKey && digest) cloud?.cache.setAttribution(cacheKey, digest, values, item.matches[0].value!);
+      if (updated && cacheKey && digest) cloud?.cache.setAttribution(cacheKey, digest, values, item.score);
       apply(item);
       const missing = values.filter(v => v === null).length;
       if (missing > 0) {

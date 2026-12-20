@@ -175,18 +175,24 @@ function proofFor(entry: CachedVerdict, digest: string, count: number): CachedAt
   return proofs(entry).find(p => p.digest === digest && p.values.length === count);
 }
 
+function orderedVerdict(value: CachedVerdict, source: LedgerOrder) {
+  const verdictOrder = orderOf(value.verdictOrder, source);
+  const [attribution, ...others] = proofs(value).map(proof => ({
+    ...proof, orders: proof.values.map((score, i) => score === null ? null : orderOf(proof.orders?.[i], source)),
+  }));
+  return { ...verdictFields(value), verdictOrder, attribution, otherAttributions: others.length ? others : undefined };
+}
+
 function withOrder(row: Resolved<CacheEntry>): Resolved<CacheEntry> {
   const { value, at, file } = row;
   if (!value.attribution && !value.otherAttributions && value.instructionGeneration === undefined) return row;
-  const source = { at, file };
-  const verdictOrder = orderOf(value.verdictOrder, source);
-  const entry = { ...value, at: verdictOrder.at, verdictOrder };
-  const [first, ...others] = proofs(value).map(proof => ({
-    ...proof, orders: proof.values.map((score, i) => score === null ? null : orderOf(proof.orders?.[i], source)),
-  }));
-  entry.attribution = first;
-  entry.otherAttributions = others.length ? others : undefined;
-  return { ...verdictOrder, value: entry };
+  const primary = orderedVerdict(value, { at, file });
+  const entry: CacheEntry = { ...value, ...primary, at: primary.verdictOrder.at };
+  if (value.instructionGeneration === 0 && Array.isArray(value.otherColdVerdicts)) {
+    entry.otherColdVerdicts = value.otherColdVerdicts.filter(v => readCacheEntry(v) && v.kind === entry.kind)
+      .map(v => orderedVerdict(v, { at, file }));
+  } else delete entry.otherColdVerdicts;
+  return { ...primary.verdictOrder, value: entry };
 }
 
 function confirmedThrough(value: number, scores: InstructionScores | undefined): number {
@@ -426,7 +432,8 @@ export class Cache {
     if (!entry || score === undefined || entry.value === score) return entry;
     if (!Array.isArray(entry.otherColdVerdicts)) return;
     const selected = entry.otherColdVerdicts.find(v => v?.kind === entry.kind && v.value === score);
-    if (selected) return { ...entry, ...verdictFields(selected), at: selected.verdictOrder?.at };
+    if (selected) return { ...entry, ...verdictFields(selected), at: selected.verdictOrder?.at,
+      otherColdVerdicts: [verdictFields(entry), ...entry.otherColdVerdicts.filter(v => v !== selected)] };
   }
 
   getAttribution(key: string, digest: string, count: number, score?: number): InstructionScores | null {
@@ -448,7 +455,7 @@ export class Cache {
     if (this.pending.get(key) === entry) Object.assign(entry, updated);
     else {
       const verdictOrder = entry.verdictOrder ?? this.ledger?.storedOrder(key);
-      this.stage(key, { ...entry, ...updated, otherColdVerdicts: undefined, verdictOrder, at: verdictOrder?.at ?? entry.at });
+      this.stage(key, { ...entry, ...updated, verdictOrder, at: verdictOrder?.at ?? entry.at });
     }
   }
 

@@ -1336,6 +1336,20 @@ await testAsync("run: the active Cloud cutoff decides when a competing incomplet
       assert.ok(blocks((await run({ ...opts, client: fast })).findings, "error"));
     } finally { release(); }
     assert.equal((await late).findings[0]?.category, "advisory");
+    const denied = fakeClient(() => { throw new JevError("denied", { kind: "auth" }); });
+    denied.model = retry.model;
+    const highRule = { ...rule, languageDir: "raised" };
+    const highKey = `raised/${rule.id}`;
+    const cutoffs = { [highKey]: 0.8 };
+    for (const rules of [[rule, highRule], [highRule, rule]]) {
+      const both = await run({ ...opts, client: denied, rules, cutoffs });
+      const standard = both.findings.find(f => f.ruleKey === rule.id);
+      const strict = both.findings.find(f => f.ruleKey === highKey);
+      assert.equal(standard?.violates?.length, 2);
+      assert.equal(strict?.category, "advisory");
+      assert.deepEqual(strict?.instructionScores, [0.1, null]);
+      assert.ok(both.credentialRefused);
+    }
     const low = await run({ ...opts, client: retry, recordInstructions: true });
     assert.ok(blocks(low.findings, "error"));
     assert.equal(low.findings[0]?.value, 0.6);
