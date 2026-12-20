@@ -38,7 +38,7 @@
  *     rule or invent a finding. It belongs next to the rule files in review,
  *     not in a build-artifact directory.
  */
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { statSync } from "node:fs";
 import { Ledger, compareOrder, isLedgerTime, type Resolved } from "./ledger.ts";
 import { ruleTextHash } from "./rules.ts";
@@ -146,6 +146,14 @@ export function readCacheEntry(raw: unknown): CacheEntry | null {
   return e && typeof e === "object" && typeof e.value === "number" && Number.isFinite(e.value) && typeof e.kind === "string" ? (e as CacheEntry) : null;
 }
 
+let lastRefresh = 0;
+
+export function startInstructionRefresh(): string {
+  const micros = Math.floor((performance.timeOrigin + performance.now()) * 1000);
+  lastRefresh = Math.max(micros, lastRefresh + 1);
+  return `${String(lastRefresh).padStart(16, "0")}-${randomUUID()}`;
+}
+
 function generation(entry: CacheEntry): number {
   const n = entry.instructionGeneration;
   return typeof n === "number" && Number.isSafeInteger(n) && n > 0 ? n : 0;
@@ -174,8 +182,11 @@ readCacheEntry.merge = (latest: Resolved<CacheEntry>, earlier?: Resolved<CacheEn
   const a = withOrder(latest);
   if (!earlier) return a;
   const b = withOrder(earlier);
-  const refresh = generation(a.value) - generation(b.value);
-  if (refresh !== 0) return refresh > 0 ? a : b;
+  const difference = generation(a.value) - generation(b.value);
+  if (difference !== 0) return difference > 0 ? a : b;
+  const left = typeof a.value.instructionRefresh === "string" ? a.value.instructionRefresh : "";
+  const right = typeof b.value.instructionRefresh === "string" ? b.value.instructionRefresh : "";
+  if (left !== right) return left > right ? a : b;
   const [winner, other] = compareOrder(a, b) >= 0 ? [a, b] : [b, a];
   const base = winner.value.attribution, previous = other.value.attribution;
   if (!previous) return winner;

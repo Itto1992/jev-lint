@@ -1347,6 +1347,9 @@ reports an error; only a complete set of usable negative answers can retract it.
 For Google Cloud, the cache retains each answered instruction, even when
 a later request fails. Concurrent checks of the same change and instructions
 combine their answers. A forced refresh starts a new set of answers.
+If two forced checks read the same cache state, the one that started
+its refresh later takes precedence, even if it finishes first. Each
+refresh keeps its own instructions. A unique ID breaks start-time ties.
 Once the whole change reaches the cutoff, one instruction at or above it
 confirms the finding. Clearing it requires every instruction to score below
 the cutoff. An inconclusive change appears as an advisory with recovery steps

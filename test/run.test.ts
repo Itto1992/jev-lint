@@ -1160,6 +1160,15 @@ await testAsync("run: Cloud replay rechecks every repeated change under the inst
   }
 });
 
+function pauseRequests(client: ReturnType<typeof fakeClient>) {
+  let start!: () => void, release!: () => void;
+  const dispatched = new Promise<void>(resolve => { start = resolve; });
+  const delay = new Promise<void>(resolve => { release = resolve; });
+  const send = client.askSplitting;
+  client.askSplitting = async (...args) => { start(); await delay; return send(...args); };
+  return { dispatched, release };
+}
+
 await testAsync("run: the first forced Cloud verdict wins over a delayed cold lookup", async () => {
   const { run } = await import("../src/run.ts");
   const cwd = changeFixture();
@@ -1169,16 +1178,12 @@ await testAsync("run: the first forced Cloud verdict wins over a delayed cold lo
     slow.model = fast.model = cloud;
     const opts = { cwd, rules: [changeRule({ severity: "error" })], paths: [], commits: { range: "HEAD" },
       cachePath: join(cwd, "cache") };
-    let started!: () => void, finish!: () => void;
-    const pending = new Promise<void>(resolve => { started = resolve; });
-    const delay = new Promise<void>(resolve => { finish = resolve; });
-    const send = slow.askSplitting;
-    slow.askSplitting = async (...args) => { started(); await delay; return send(...args); };
+    const { dispatched, release } = pauseRequests(slow);
     const older = run({ ...opts, client: slow });
-    await Promise.race([pending, older.then(() => assert.fail("missing cold lookup"))]);
+    await Promise.race([dispatched, older.then(() => assert.fail("missing cold lookup"))]);
     try {
       assert.ok(blocks((await run({ ...opts, client: fast, force: true })).findings, "error"));
-    } finally { finish(); }
+    } finally { release(); }
     assert.equal((await older).stats.reported, 0);
     const offline = fakeClient(() => { throw new Error("unexpected submission"); });
     offline.model = cloud;
@@ -1189,6 +1194,44 @@ await testAsync("run: the first forced Cloud verdict wins over a delayed cold lo
   } finally { rmSync(cwd, { recursive: true, force: true }); }
 });
 
+for (const warmStart of [false, true]) {
+  const start = warmStart ? "warm" : "cold";
+  for (const partial of [false, true]) {
+    const outcome = partial ? "retries only its missing check" : "keeps its confirmed blocker";
+    await testAsync(`run: the later of two forced Cloud checks on a ${start} cache ${outcome}`, async () => {
+      const { run } = await import("../src/run.ts");
+      const cwd = changeFixture();
+      try {
+        const opts = { cwd, rules: [changeRule({ severity: "error" })], paths: [], commits: { range: "HEAD" },
+          cachePath: join(cwd, "cache") };
+        const slow = fakeClient(() => partial ? 0.9 : 0.1);
+        const fast = fakeClient(q => {
+          if (!partial || !q.instruction) return 0.9;
+          return String(q.body).includes("changelog") ? Number.NaN : 0.1;
+        });
+        const retry = fakeClient(() => 0.1);
+        slow.model = fast.model = retry.model = "google-cloud:gemini-decision-2@lint-project";
+        if (warmStart) await run({ ...opts, client: slow, force: true });
+        const { dispatched, release } = pauseRequests(slow);
+        const older = run({ ...opts, client: slow, force: true });
+        await Promise.race([dispatched, older.then(() => assert.fail("missing refresh"))]);
+        try {
+          const newer = await run({ ...opts, client: fast, force: true });
+          assert.equal(blocks(newer.findings, "error"), !partial);
+          if (partial) assert.equal(newer.findings[0]?.category, "advisory");
+        } finally { release(); }
+        assert.equal(blocks((await older).findings, "error"), partial);
+        const cached = await run({ ...opts, client: retry });
+        assert.equal(cached.cachedCount, 1);
+        assert.equal(retry.asked.length, partial ? 1 : 0);
+        if (partial) assert.match(String((retry.asked[0]!.instructions as { body: string }).body), /changelog/);
+        assert.equal(blocks(cached.findings, "error"), !partial);
+        assert.equal(cached.stats.reported, partial ? 0 : 1);
+      } finally { rmSync(cwd, { recursive: true, force: true }); }
+    });
+  }
+}
+
 await testAsync("run: a late instruction answer cannot undo a forced Cloud check", async () => {
   const { run } = await import("../src/run.ts");
   const cwd = changeFixture();
@@ -1198,13 +1241,9 @@ await testAsync("run: a late instruction answer cannot undo a forced Cloud check
     const rule = changeRule({ severity: "error", at: 0.8 });
     const opts = { cwd, client, rules: [rule], paths: [], commits: { range: "HEAD" }, cachePath: join(cwd, "cache") };
     assert.equal((await run(opts)).stats.reported, 0);
-    let release!: () => void, waiting!: () => void;
-    const dispatched = new Promise<void>(resolve => { waiting = resolve; });
-    const pending = new Promise<void>(resolve => { release = resolve; });
     const late = fakeClient(() => 0.9);
     late.model = client.model;
-    const ask = late.askSplitting;
-    late.askSplitting = async (...args) => { waiting(); await pending; return ask(...args); };
+    const { dispatched, release } = pauseRequests(late);
     const cutoffs = { [rule.id]: 0.5 };
     const prior = run({ ...opts, client: late, cutoffs });
     await Promise.race([dispatched, prior.then(() => assert.fail("missing instruction request"))]);
