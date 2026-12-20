@@ -1635,6 +1635,73 @@ await testAsync("run: two change rules over one commit share a batch but never a
   }
 });
 
+await testAsync("run: a partial strict Cloud batch keeps a confirmed verdict through refusal and recovery", async () => {
+  const { run } = await import("../src/run.ts");
+  const cwd = changeFixture();
+  try {
+    const rules = ["first", "second"].map(id => changeRule({ id, severity: "error" }));
+    const model = "google-cloud:gemini-decision-2@lint-project";
+    const strictCache = { namespace: "account", repository: "example/project", endpoint: "test", model };
+    const opts = { cwd, rules, paths: [], commits: { range: "HEAD" }, cachePath: join(cwd, "cache"), strictCache };
+    const seed = fakeClient(() => 0.9), denied = fakeClient(() => { throw new JevError("denied", { kind: "auth" }); });
+    const missing = fakeClient(() => Number.NaN), restored = fakeClient(() => 0.1);
+    seed.model = denied.model = missing.model = restored.model = model;
+    const send = seed.askSplitting;
+    seed.askSplitting = async (state, questions) => {
+      const res = await send(state, questions);
+      if (!isDirectiveQuestion(Object.values(questions)[0]!)) delete res.answers![Object.keys(questions)[1]!];
+      return res;
+    };
+    const first = await run({ ...opts, client: seed, force: true });
+    assert.equal(first.stats.missing, 1);
+    assert.ok(blocks(first.findings, "error"));
+    for (const client of [denied, missing, restored]) {
+      const result = await run({ ...opts, client });
+      assert.equal(result.cachedCount, 1);
+      assert.equal(result.stats.missing, client === restored ? 0 : 1);
+      assert.deepEqual(result.findings, first.findings);
+      assert.deepEqual(client.states, [seed.states[0]]);
+      if (client === denied) assert.ok(result.credentialRefused);
+      else assert.deepEqual(client.asked, seed.asked.slice(0, 2));
+    }
+    const warm = await run({ ...opts, client: denied });
+    assert.equal(warm.cachedCount, 2);
+    assert.deepEqual(warm.findings, first.findings);
+    assert.equal(denied.spent.calls, 1);
+    const retry = await run({ ...opts, client: denied, force: true });
+    assert.equal(retry.cachedCount, 0);
+    assert.equal(retry.stats.missing, 2);
+    assert.equal((await run({ ...opts, client: restored, force: true })).stats.reported, 0);
+    assert.equal((await run({ ...opts, client: denied })).stats.reported, 0);
+  } finally { rmSync(cwd, { recursive: true, force: true }); }
+});
+
+await testAsync("run: a failed strict retry reuses only valid cached answers from the original batch", async () => {
+  const { run } = await import("../src/run.ts");
+  const cwd = mkdtempSync(join(tmpdir(), "jev-strict-retry-"));
+  try {
+    const path = join(cwd, "changes.sql");
+    const source = "-- name: A :one\nSELECT 1;\n-- name: B :one\nSELECT 2;\n";
+    writeFileSync(path, source);
+    const seed = fakeClient(q => JSON.stringify(q).includes("SELECT 1") ? 0.9 : Number.NaN);
+    const strictCache = { namespace: "account", repository: "example/project", endpoint: "test", model: seed.model! };
+    const opts = { cwd, rules: [blockRule({ severity: "error" })], paths: [path], cachePath: join(cwd, "cache"), strictCache };
+    const first = await run({ ...opts, client: seed });
+    assert.equal(first.stats.missing, 1);
+    assert.ok(blocks(first.findings, "error"));
+    const failed = fakeClient(() => { throw new Error("offline"); });
+    const retry = await run({ ...opts, client: failed });
+    assert.equal(retry.cachedCount, 1);
+    assert.deepEqual(retry.findings, first.findings);
+    assert.equal(retry.errors?.[0]?.subjects, 1);
+    assert.equal(retry.stats.missing, 1);
+    writeFileSync(path, source.replace("SELECT 2", "SELECT 3"));
+    const changed = await run({ ...opts, client: failed });
+    assert.equal(changed.cachedCount, 0);
+    assert.equal(changed.stats.missing, 2);
+  } finally { rmSync(cwd, { recursive: true, force: true }); }
+});
+
 await testAsync("run: strict cache keys cover the entire request, model, policy and tenant", async () => {
   const { run } = await import("../src/run.ts");
   const cwd = realpathSync(mkdtempSync(join(tmpdir(), "jev-strict-")));

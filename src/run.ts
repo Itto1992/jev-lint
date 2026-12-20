@@ -549,71 +549,68 @@ export async function run({
    * and samples do not care about the order they were drawn in.
    */
   const askBatch = async (batch: Batch, out: Scored[]): Promise<void> => {
-    try {
-      if (scope && persistTo && !force) {
-        const hits = batch.subjects.map((s) => cache.get(strictVerdictKey(batch, s, scope), s.rule.kind));
-        if (hits.every((answer, i) => isUsableAnswer(answer, batch.subjects[i].rule.kind, scaleOf(batch.subjects[i].rule)))) {
-          batch.subjects.forEach((s, i) => {
-            for (const twin of wanted.get(s.key!) ?? [s]) out.push({ subject: { ...twin, arm: batch.arm }, answer: hits[i], cached: true });
-          });
-          return;
-        }
+    const hits = scope && persistTo && !force ? batch.subjects.map(s => {
+      const answer = cache.get(strictVerdictKey(batch, s, scope), s.rule.kind);
+      return isUsableAnswer(answer, s.rule.kind, scaleOf(s.rule)) ? answer : null;
+    }) : null;
+    const emit = (s: Subject, answer: Answer | null, cached: boolean) => {
+      for (const twin of wanted.get(s.key!) ?? [s]) {
+        out.push({ subject: { ...twin, arm: batch.arm }, answer, cached });
       }
-      const { response: res, failure } = await requests.askBatch(batch.state, batch.questions);
-      let missing = 0;
-      batch.subjects.forEach((s) => {
-        // `s.id`, not the loop index: `makeBatch` assigned these ids and built
-        // the state from the same numbering, so reading them back is what
-        // couples an answer to its subject. Re-deriving from the index works
-        // only while nothing ever reorders or filters `batch.subjects`, and
-        // fails silently if anything does -- every id still well-formed, every
-        // answer attributed to the wrong subject.
-        const answer = readAnswer(res.answers, s.id ?? questionId(0), s.rule.kind, scaleOf(s.rule));
-        if (!answer) missing++;
-        // One verdict answers for every subject that shared its key.
-        //
-        // `arm: batch.arm` is not redundant. The twins come from the
-        // pre-planning subject list and still carry the arm their RULE asked
-        // for; the batch carries the arm the question was actually asked at,
-        // after any step-down. Recording the declared one made every rule-axis
-        // finding, cache entry and replay record claim `located` for a question
-        // asked at `local`.
-        for (const twin of wanted.get(s.key!) ?? [s]) {
-          out.push({ subject: { ...twin, arm: batch.arm }, answer, cached: false });
-        }
-        if (answer && persistTo) {
-          // Stored under the arm the question was ACTUALLY asked at, which is
-          // not always the arm it was looked up under: `s.key` carries the arm
-          // the rule asked for, and a batch over the state budget steps down.
-          // Keying the answer on the declared arm filed a `local` verdict as
-          // the answer to a `located` question, and served it as one the next
-          // time the file was small enough not to degrade. A miss is the right
-          // outcome there -- that question has never been asked.
-          const storeKey =
-            scope ? strictVerdictKey(batch, s, scope) : batch.arm === s.arm
-              ? s.key!
-              : verdictKey(s.rule, batch.arm, s.text, effectiveAxis(s), s.promoted ? (s.matchText ?? null) : null, contextKey(s, batch.arm, evidence(s)), s.captured);
-          cache.set(storeKey, answer, {
-            ...(cloud && s.rule.subject === "change" && instructionSet),
-            rule: s.rule.id,
-            draft: ruleTextHash(s.rule),
-            arm: batch.arm,
-            file: s.file,
-            line: s.line,
-          });
-        }
-      });
-      if (failure) reportFailure(batch, missing, failure.cause);
-    } catch (err: unknown) {
-      reportFailure(batch, batch.subjects.length, err);
-      // Fail open: a failed batch yields no verdicts, which the gate records as
-      // `missing` rather than as a clean bill of health.
-      for (const s of batch.subjects) {
-        for (const twin of wanted.get(s.key!) ?? [s]) {
-          out.push({ subject: { ...twin, arm: batch.arm }, answer: null, cached: false });
-        }
-      }
+    };
+    if (hits?.every(Boolean)) {
+      batch.subjects.forEach((s, i) => emit(s, hits[i], true));
+      return;
     }
+    const { response: res, failure } = await requests.askBatch(batch.state, batch.questions)
+      .catch((cause: unknown) => ({ response: { answers: {} }, failure: { cause } }));
+    let missing = 0;
+    batch.subjects.forEach((s, i) => {
+      // `s.id`, not the loop index: `makeBatch` assigned these ids and built
+      // the state from the same numbering, so reading them back is what
+      // couples an answer to its subject. Re-deriving from the index works
+      // only while nothing ever reorders or filters `batch.subjects`, and
+      // fails silently if anything does -- every id still well-formed, every
+      // answer attributed to the wrong subject.
+      const answer = readAnswer(res?.answers, s.id ?? questionId(0), s.rule.kind, scaleOf(s.rule));
+      const hit = hits?.[i];
+      if (hit && (!answer || (cloud && s.rule.subject === "change"))) {
+        emit(s, hit, true);
+        return;
+      }
+      if (!answer) missing++;
+      // One verdict answers for every subject that shared its key.
+      //
+      // `arm: batch.arm` is not redundant. The twins come from the
+      // pre-planning subject list and still carry the arm their RULE asked
+      // for; the batch carries the arm the question was actually asked at,
+      // after any step-down. Recording the declared one made every rule-axis
+      // finding, cache entry and replay record claim `located` for a question
+      // asked at `local`.
+      emit(s, answer, false);
+      if (answer && persistTo) {
+        // Stored under the arm the question was ACTUALLY asked at, which is
+        // not always the arm it was looked up under: `s.key` carries the arm
+        // the rule asked for, and a batch over the state budget steps down.
+        // Keying the answer on the declared arm filed a `local` verdict as
+        // the answer to a `located` question, and served it as one the next
+        // time the file was small enough not to degrade. A miss is the right
+        // outcome there -- that question has never been asked.
+        const storeKey =
+          scope ? strictVerdictKey(batch, s, scope) : batch.arm === s.arm
+            ? s.key!
+            : verdictKey(s.rule, batch.arm, s.text, effectiveAxis(s), s.promoted ? (s.matchText ?? null) : null, contextKey(s, batch.arm, evidence(s)), s.captured);
+        cache.set(storeKey, answer, {
+          ...(cloud && s.rule.subject === "change" && instructionSet),
+          rule: s.rule.id,
+          draft: ruleTextHash(s.rule),
+          arm: batch.arm,
+          file: s.file,
+          line: s.line,
+        });
+      }
+    });
+    if (failure) reportFailure(batch, missing, failure.cause);
   };
 
   const perPass: Scored[][] = Array.from({ length: passes }, () => []);
