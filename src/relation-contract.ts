@@ -39,7 +39,6 @@ export interface RelationReport {
   coverage: { expectedClaims: number; unplannedClaims: number; plannedRelations: number; selectedRelations: number; answered: number; missing: number; insufficientContext: number; ungroundedRelations: number; deferred: number; outsideChange: number };
   usage: { requests: number; inputTokens: number; usd: number };
   errors: Array<{ relationId: string; code: "request-failed" | "unusable-answer" }>;
-  credentialRefused?: true;
 }
 
 export const relationDigest = (value: unknown): string => createHash("sha256").update(JSON.stringify(value)).digest("hex");
