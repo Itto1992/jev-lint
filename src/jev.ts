@@ -263,7 +263,7 @@ class SplitFailure extends JevError {
 interface RequestSession {
   pending: Set<Promise<void>>;
   stopped: AbortSignal;
-  stop(error: JevError, cancelQueued?: boolean): void;
+  stop(error: JevError): void;
 }
 
 const sessions = new WeakMap<AbortSignal, RequestSession>();
@@ -280,14 +280,9 @@ function holdDispatch(pending: Set<Promise<void>>) {
 
 export function requestSession(client: AskClient) {
   const refusal = new AbortController();
-  const stopped = new AbortController();
   const session: RequestSession = {
-    pending: new Set(), stopped: stopped.signal,
-    stop(error, cancelQueued = true) {
-      if (stopped.signal.aborted) return;
-      stopped.abort(error);
-      if (cancelQueued) refusal.abort(error);
-    },
+    pending: new Set(), stopped: refusal.signal,
+    stop(error) { refusal.abort(error); },
   };
   sessions.set(refusal.signal, session);
   async function askBatch(state: unknown, questions: Record<string, Question>): Promise<{ response: SystemOneResponse; failure?: SplitFailure }> {
@@ -480,15 +475,14 @@ export class Jev implements AskClient {
     // `rateLimitRetries` for the server saying "not now". A 429 is answered
     // in 20 ms upstream and means nothing about the request, so it is
     // counted, waited out at a lower rate, and sent again.
-    let signal = untilRefused ? AbortSignal.any([this.control.signal, untilRefused]) : this.control.signal;
+    const signal = untilRefused ? AbortSignal.any([this.control.signal, untilRefused]) : this.control.signal;
     const session = untilRefused && sessions.get(untilRefused);
     let attempt = 0;
     let limited = 0;
     const waitToRetry = async (failure: JevError, ms: number) => {
-      if (session) signal = AbortSignal.any([this.control.signal, session.stopped]);
       try { await this.control.wait(ms, signal); }
       catch (cause) {
-        if (cause instanceof JevError && cause === session?.stopped.reason && !untilRefused?.aborted) {
+        if (cause instanceof JevError && cause === session?.stopped.reason && this.customJevProxy) {
           throw new InterruptedRetry(failure, cause);
         }
         throw cause;
@@ -532,6 +526,7 @@ export class Jev implements AskClient {
           await reservation.revalidate();
         }
         if (prepared?.isCurrent?.() === false) continue;
+        signal.throwIfAborted();
         reservation.commit();
         committed = true;
       } finally {
@@ -568,7 +563,7 @@ export class Jev implements AskClient {
         clearTimeout(timer);
         const detail = this.httpErrorDetail(res.status, "", "auth") || (res.status === 401 ? "check credentials" : "check account credits");
         const refusal = new JevError(`HTTP ${res.status}: ${detail}`, { status: res.status, kind: "auth" });
-        session.stop(refusal, !this.customJevProxy);
+        session.stop(refusal);
         void res.body?.cancel().catch(() => {});
         throw refusal;
       }
@@ -662,7 +657,6 @@ export class Jev implements AskClient {
     for (let i = 0; i < entries.length; i += size) {
       try {
         untilRefused?.throwIfAborted();
-        stopped?.throwIfAborted();
         collect(await this.askSplitting(state, Object.fromEntries(entries.slice(i, i + size)), untilRefused));
       } catch (error) {
         if (error instanceof SplitFailure) collect(error.completed);

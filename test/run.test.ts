@@ -570,7 +570,7 @@ await testAsync("run: a split refusal counts unusable and unanswered verdicts to
   } finally { rmSync(cwd, { recursive: true, force: true }); }
 });
 
-await testAsync("run: a proxy blocking one batch preserves a queued threshold finding", async () => {
+await testAsync("run: only a request-local proxy denial leaves queued verdicts available", async () => {
   const { run } = await import("../src/run.ts");
   const cwd = mkdtempSync(join(tmpdir(), "jev-proxy-"));
   try {
@@ -593,9 +593,11 @@ await testAsync("run: a proxy blocking one batch preserves a queued threshold fi
         },
       });
       const result = await run({ cwd, paths, rules: [rule], cachePath: null, client, concurrency: 2 });
-      assert.equal(sent, 2, challenge);
-      assert.equal(result.stats.missing, 1);
-      assert.equal(result.stats.reported, 1);
+      const refused = status === 401 || status === 402;
+      assert.equal(sent, refused ? 1 : 2, challenge);
+      assert.equal(result.stats.missing, refused ? 2 : 1);
+      assert.equal(result.stats.reported, refused ? 0 : 1);
+      assert.equal(result.errors?.length, 1);
       assert.match(result.errors![0].error, new RegExp(String(status)));
       assert.doesNotMatch(result.errors![0].error, /HTML/);
     }
