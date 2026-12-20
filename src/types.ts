@@ -785,9 +785,12 @@ export interface GateResult {
 
 // --------------------------------------------------------------------- cache
 
+export interface LedgerOrder { at: string; file: string }
+
 export interface CacheEntry {
   value: number;
-  attribution?: { digest: string; values: InstructionScores };
+  verdictOrder?: LedgerOrder;
+  attribution?: { digest: string; values: InstructionScores; orders?: (LedgerOrder | null)[] };
   instructionGeneration?: number;
   confidence: number | null;
   kind: RuleKind;

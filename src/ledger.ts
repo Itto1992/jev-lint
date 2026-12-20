@@ -31,6 +31,7 @@
  * answer a question -- so it belongs in review, next to the rules.
  */
 import { randomBytes } from "node:crypto";
+import type { LedgerOrder } from "./types.ts";
 import { lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -42,15 +43,21 @@ export interface CompactResult { kept: number; dropped: number; removed: string[
 export const MIGRATED_AT = "1970-01-01T00:00:00.000Z";
 
 const KEY = /^[\w.:-]{1,256}$/;
-const isTime = (v: unknown): v is string => typeof v === "string" && /^\d{4}-\d\d-\d\dT/.test(v) && Number.isFinite(Date.parse(v));
+export const isLedgerTime = (v: unknown): v is string => typeof v === "string" && /^\d{4}-\d\d-\d\dT/.test(v) && Number.isFinite(Date.parse(v));
 
 /** `20261122T010203004Z-1a2b3c4d.jsonl`: sorts chronologically, unique per writer. */
 export function ledgerFileName(at: Date = new Date()): string {
   return `${at.toISOString().replace(/[-:.]/g, "")}-${randomBytes(4).toString("hex")}.jsonl`;
 }
 
-interface Resolved<V> { at: string; value: V; file: string }
-type LedgerReader<V> = ((raw: unknown) => V | null) & { merge?: (latest: V, earlier: V) => V };
+export interface Resolved<V> extends LedgerOrder { value: V }
+type LedgerReader<V> = ((raw: unknown) => V | null) & {
+  merge?: (latest: Resolved<V>, earlier?: Resolved<V>) => Resolved<V>;
+};
+
+export function compareOrder(a: LedgerOrder, b: LedgerOrder): number {
+  return Date.parse(a.at) - Date.parse(b.at) || (a.file < b.file ? -1 : a.file > b.file ? 1 : 0);
+}
 
 export class Ledger<V> {
   readonly dir: string;
@@ -101,7 +108,7 @@ export class Ledger<V> {
         if (!line.trim()) continue;
         let raw: Partial<LedgerEntry<unknown>> | null = null;
         try { raw = JSON.parse(line); } catch { /* counted */ }
-        const value = raw && typeof raw.key === "string" && KEY.test(raw.key) && isTime(raw.at) ? read(raw.value) : null;
+        const value = raw && typeof raw.key === "string" && KEY.test(raw.key) && isLedgerTime(raw.at) ? read(raw.value) : null;
         if (!raw || value === null) { bad += 1; continue; }
         ledger.accept(raw.key!, { at: raw.at!, value, file: name });
       }
@@ -115,12 +122,8 @@ export class Ledger<V> {
     // The later instant wins -- parsed, so an offset time orders by when it
     // was, not by its text; on a tie the later file does, and files are read
     // in name order.
-    const order = current ? Date.parse(next.at) - Date.parse(current.at) : 1;
-    const newer = order > 0 || (order === 0 && next.file >= current!.file);
-    if (current && this.merge) {
-      const [latest, earlier] = newer ? [next, current] : [current, next];
-      this.resolved.set(key, { ...latest, value: this.merge(latest.value, earlier.value) });
-    } else if (newer) this.resolved.set(key, next);
+    const [latest, earlier] = !current || compareOrder(next, current) >= 0 ? [next, current] : [current, next];
+    this.resolved.set(key, this.merge ? this.merge(latest, earlier) : latest);
   }
 
   /** The winning entry of a key: a pending answer wins only when it is not older than the stored one. */
@@ -142,7 +145,7 @@ export class Ledger<V> {
 
   /** Record an answer; it reaches disk on `flush`. */
   put(key: string, value: V, at: string = new Date().toISOString()): void {
-    if (!KEY.test(key) || !isTime(at)) throw new Error(`invalid ledger entry ${key.slice(0, 40)}`);
+    if (!KEY.test(key) || !isLedgerTime(at)) throw new Error(`invalid ledger entry ${key.slice(0, 40)}`);
     // Two answers of one key before a flush: keep the newer; on equal times, the last written.
     const current = this.pending.get(key);
     if (!current || Date.parse(at) >= Date.parse(current.at)) this.pending.set(key, { key, at, value });

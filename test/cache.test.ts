@@ -5,10 +5,97 @@ import { mock } from "node:test";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Cache, CACHE_SCHEMA, readCacheEntry, verdictKey, contextKey } from "../src/cache.ts";
-import { Ledger } from "../src/ledger.ts";
+import { Ledger, LEDGER_SCHEMA } from "../src/ledger.ts";
 import type { Answer, StateArm } from "../src/types.ts";
 import { scoreRule, subjectOf, answer } from "./builders.ts";
 import { test } from "./harness.ts";
+
+function writeVersion(dir: string, file: string, at: string, value: number, generation: number, scores: (number | null)[]): void {
+  const entry = { value, kind: "noul", confidence: null, at, instructionGeneration: generation,
+    attribution: { digest: "context", values: scores } };
+  const header = { schema: LEDGER_SCHEMA, namespace: CACHE_SCHEMA };
+  writeFileSync(join(dir, `${file}.jsonl`), [header, { key: "item", at, value: entry }].map(v => JSON.stringify(v)).join("\n") + "\n");
+}
+
+test("cache: instruction answers retain their own order across partial compactions", () => {
+  for (const [a, b, c] of ["abc", "acb", "bac", "bca", "cab", "cba"]) {
+    const dir = mkdtempSync(join(tmpdir(), "jev-order-"));
+    try {
+      const load = () => Ledger.load(dir, CACHE_SCHEMA, readCacheEntry);
+      const check = () => assert.deepEqual(Cache.load(dir).getAttribution("item", "context", 2), [0.1, 0.9]);
+      writeVersion(dir, a!, "2026-10-01T00:00:01Z", 0.9, 1, [0.9, null]);
+      writeVersion(dir, b!, "2026-10-01T00:00:03Z", 0.9, 1, [null, 0.9]);
+      const partial = load();
+      writeVersion(dir, c!, "2026-10-01T01:00:02+01:00", 0.9, 1, [0.1, null]);
+      check();
+      partial.compact();
+      check();
+      load().compact();
+      check();
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  }
+});
+
+test("cache: a resumed check preserves the age of the score and verdict it reused", () => {
+  const dir = mkdtempSync(join(tmpdir(), "jev-resume-"));
+  try {
+    writeVersion(dir, "a", "2020-01-01T00:00:01Z", 0.1, 1, [0.1, null]);
+    const delayed = Cache.load(dir);
+    writeVersion(dir, "b", "2020-01-01T00:00:02Z", 0.9, 1, [0.9, null]);
+    const partial = delayed.getAttribution("item", "context", 2)!;
+    delayed.setAttribution("item", "context", [partial[0]!, 0.2]);
+    assert.ok(delayed.save());
+    Ledger.load(dir, CACHE_SCHEMA, readCacheEntry).compact();
+    const cache = Cache.load(dir);
+    assert.equal(cache.get("item", "noul")?.value, 0.9);
+    assert.deepEqual(cache.getAttribution("item", "context", 2), [0.9, 0.2]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("cache: an older generation cannot advance a newer verdict's ordering metadata", () => {
+  const dir = mkdtempSync(join(tmpdir(), "jev-generation-"));
+  try {
+    writeVersion(dir, "a", "2026-10-01T00:00:02Z", 0.1, 1, [0.1]);
+    writeVersion(dir, "b", "2026-10-01T00:00:04Z", 0.1, 0, [0.1]);
+    const snapshot = Ledger.load(dir, CACHE_SCHEMA, readCacheEntry);
+    assert.equal(snapshot.entries()[0]!.at, "2026-10-01T00:00:02Z");
+    snapshot.compact();
+    writeVersion(dir, "c", "2026-10-01T00:00:03Z", 0.9, 1, [0.9]);
+    const cache = Cache.load(dir);
+    assert.equal(cache.get("item", "noul")?.value, 0.9);
+    assert.deepEqual(cache.getAttribution("item", "context", 1), [0.9]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("cache: malformed ordering metadata cannot invalidate the verdict during compaction", () => {
+  const dir = mkdtempSync(join(tmpdir(), "jev-order-invalid-"));
+  try {
+    const ledger = Ledger.load(dir, CACHE_SCHEMA, readCacheEntry);
+    ledger.put("item", { value: 0.9, confidence: null, kind: "noul", instructionGeneration: 0,
+      verdictOrder: { at: "1", file: "x" }, attribution: { digest: "context", values: [0.9] } });
+    ledger.flush();
+    ledger.compact();
+    assert.deepEqual(Cache.load(dir).getAttribution("item", "context", 1), [0.9]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("cache: a tie between concurrent instruction answers survives compaction", () => {
+  const dir = mkdtempSync(join(tmpdir(), "jev-tie-"));
+  try {
+    const at = "2026-10-01T00:00:01Z";
+    writeVersion(dir, "01", at, 0.1, 1, [0.1]);
+    const partial = Ledger.load(dir, CACHE_SCHEMA, readCacheEntry);
+    writeVersion(dir, "02", at, 0.9, 1, [0.9]);
+    const check = () => {
+      const cache = Cache.load(dir);
+      assert.equal(cache.get("item", "noul")?.value, 0.9);
+      assert.deepEqual(cache.getAttribution("item", "context", 1), [0.9]);
+    };
+    check();
+    partial.compact();
+    check();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
 
 test("cache: overlapping instruction checks keep each completed answer across compaction", () => {
   const dir = mkdtempSync(join(tmpdir(), "jev-overlap-"));

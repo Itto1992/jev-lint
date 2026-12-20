@@ -40,10 +40,10 @@
  */
 import { createHash } from "node:crypto";
 import { statSync } from "node:fs";
-import { Ledger } from "./ledger.ts";
+import { Ledger, compareOrder, isLedgerTime, type Resolved } from "./ledger.ts";
 import { ruleTextHash } from "./rules.ts";
 import { validInstructionScores } from "./questions.ts";
-import type { Answer, Batch, CacheEntry, Grouping, InstructionScores, Question, Rule, RuleKind, StateArm, Subject } from "./types.ts";
+import type { Answer, Batch, CacheEntry, Grouping, InstructionScores, LedgerOrder, Question, Rule, RuleKind, StateArm, Subject } from "./types.ts";
 
 export interface StrictCacheScope { namespace: string; repository: string; endpoint: string; model: string; policyDigest?: string }
 
@@ -151,16 +151,44 @@ function generation(entry: CacheEntry): number {
   return typeof n === "number" && Number.isSafeInteger(n) && n > 0 ? n : 0;
 }
 
-readCacheEntry.merge = (latest: CacheEntry, earlier: CacheEntry): CacheEntry => {
-  const refresh = generation(latest) - generation(earlier);
-  if (refresh !== 0) return refresh > 0 ? latest : earlier;
-  const fresh = latest.attribution, old = earlier.attribution;
-  if (!old || !validInstructionScores(old.values) || typeof old.digest !== "string") return latest;
-  if (!fresh) return { ...latest, attribution: old };
-  if (fresh.digest !== old.digest || !validInstructionScores(fresh.values)
-      || fresh.values.length !== old.values.length || !fresh.values.includes(null)) return latest;
-  const values = fresh.values.map((v, i) => v ?? old.values[i]!);
-  return { ...latest, attribution: { digest: fresh.digest, values } };
+function orderOf(order: LedgerOrder | null | undefined, fallback: LedgerOrder): LedgerOrder {
+  if (!order || !isLedgerTime(order.at) || typeof order.file !== "string") return fallback;
+  return order.file ? order : { at: order.at, file: fallback.file };
+}
+
+function withOrder(row: Resolved<CacheEntry>): Resolved<CacheEntry> {
+  const { value, at, file } = row;
+  if (!value.attribution && value.instructionGeneration === undefined) return row;
+  const source = { at, file };
+  const verdictOrder = orderOf(value.verdictOrder, source);
+  const entry = { ...value, at: verdictOrder.at, verdictOrder };
+  const proof = value.attribution;
+  if (proof && typeof proof.digest === "string" && validInstructionScores(proof.values)) {
+    const orders = proof.values.map((score, i) => score === null ? null : orderOf(proof.orders?.[i], source));
+    entry.attribution = { ...proof, orders };
+  } else delete entry.attribution;
+  return { ...verdictOrder, value: entry };
+}
+
+readCacheEntry.merge = (latest: Resolved<CacheEntry>, earlier?: Resolved<CacheEntry>): Resolved<CacheEntry> => {
+  const a = withOrder(latest);
+  if (!earlier) return a;
+  const b = withOrder(earlier);
+  const refresh = generation(a.value) - generation(b.value);
+  if (refresh !== 0) return refresh > 0 ? a : b;
+  const [winner, other] = compareOrder(a, b) >= 0 ? [a, b] : [b, a];
+  const base = winner.value.attribution, previous = other.value.attribution;
+  if (!previous) return winner;
+  if (!base) return { ...winner, value: { ...winner.value, attribution: previous } };
+  if (base.digest !== previous.digest || base.values.length !== previous.values.length) return winner;
+  const values = [...base.values], orders = [...base.orders!];
+  for (const [i, order] of previous.orders!.entries()) {
+    if (order && (!orders[i] || compareOrder(order, orders[i]!) > 0)) {
+      values[i] = previous.values[i]!;
+      orders[i] = order;
+    }
+  }
+  return { ...winner, value: { ...winner.value, attribution: { digest: base.digest, values, orders } } };
 };
 
 /**
@@ -235,6 +263,7 @@ export class Cache {
       ...provenance,
       at,
     };
+    delete entry.verdictOrder;
     const previous = this.entries.get(key);
     if (previous?.attribution || previous?.instructionGeneration !== undefined) {
       entry.instructionGeneration = generation(previous) + 1;
@@ -257,9 +286,15 @@ export class Cache {
   setAttribution(key: string, digest: string, values: InstructionScores): void {
     const entry = this.entries.get(key);
     if (!entry) return;
-    const attribution = { digest, values };
+    const previous = entry.attribution?.digest === digest ? entry.attribution : undefined;
+    const checked = { at: new Date().toISOString(), file: "" };
+    const orders = values.map((score, i) => {
+      if (score === null) return null;
+      return previous?.values[i] === score ? previous.orders?.[i] ?? checked : checked;
+    });
+    const attribution = { digest, values, orders };
     if (this.pending.get(key) === entry) entry.attribution = attribution;
-    else this.stage(key, { ...entry, attribution, at: new Date().toISOString() });
+    else this.stage(key, { ...entry, attribution, at: checked.at });
   }
 
   private readonly pending = new Map<string, CacheEntry>();

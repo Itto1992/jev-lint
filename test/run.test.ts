@@ -1160,6 +1160,35 @@ await testAsync("run: Cloud replay rechecks every repeated change under the inst
   }
 });
 
+await testAsync("run: the first forced Cloud verdict wins over a delayed cold lookup", async () => {
+  const { run } = await import("../src/run.ts");
+  const cwd = changeFixture();
+  try {
+    const cloud = "google-cloud:gemini-decision-2@lint-project";
+    const slow = fakeClient(() => 0.1), fast = fakeClient(() => 0.9);
+    slow.model = fast.model = cloud;
+    const opts = { cwd, rules: [changeRule({ severity: "error" })], paths: [], commits: { range: "HEAD" },
+      cachePath: join(cwd, "cache") };
+    let started!: () => void, finish!: () => void;
+    const pending = new Promise<void>(resolve => { started = resolve; });
+    const delay = new Promise<void>(resolve => { finish = resolve; });
+    const send = slow.askSplitting;
+    slow.askSplitting = async (...args) => { started(); await delay; return send(...args); };
+    const older = run({ ...opts, client: slow });
+    await Promise.race([pending, older.then(() => assert.fail("missing cold lookup"))]);
+    try {
+      assert.ok(blocks((await run({ ...opts, client: fast, force: true })).findings, "error"));
+    } finally { finish(); }
+    assert.equal((await older).stats.reported, 0);
+    const offline = fakeClient(() => { throw new Error("unexpected submission"); });
+    offline.model = cloud;
+    const warm = await run({ ...opts, client: offline });
+    assert.equal(warm.cachedCount, 1);
+    assert.equal(offline.spent.calls, 0);
+    assert.ok(blocks(warm.findings, "error"));
+  } finally { rmSync(cwd, { recursive: true, force: true }); }
+});
+
 await testAsync("run: a late instruction answer cannot undo a forced Cloud check", async () => {
   const { run } = await import("../src/run.ts");
   const cwd = changeFixture();
