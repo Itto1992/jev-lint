@@ -1430,11 +1430,22 @@ gate. An incomplete attribution follow-up keeps the original finding and
 reports an error; only a complete set of usable negative answers can retract it.
 
 For Google Cloud, the cache retains each answered instruction, even when
-a later request fails. Concurrent checks of the same change and instructions
-combine their answers. A forced refresh starts a new set of answers.
-If two forced checks read the same cache state, the one that started
-its refresh later takes precedence, even if it finishes first. Each
-refresh keeps its own instructions. A unique ID breaks start-time ties.
+a later request fails. Concurrent checks of the same change with the same
+whole-change score combine their instruction answers. If two initial
+checks return different whole-change scores, each stays paired with its
+own evidence. The cache keeps the pair that confirms a finding at the
+highest cutoff, using the higher whole-change score to break ties.
+
+A forced refresh starts a new set of answers. With caching enabled, each
+forced change check reserves a number by atomically renaming an empty directory
+in the cache's `.jev-lint-refresh/`. For each key, the highest reservation
+with a saved verdict wins, regardless of clock skew or completion order.
+This ordering covers writers sharing that directory. Independent copies
+can reserve the same number, so a unique ID breaks ties when merging them.
+A fresh checkout continues from the highest saved number. If registration
+fails, check write access and retry. If initialization was interrupted
+and the directory is empty, remove it once all forced checks have stopped.
+
 Once the whole change reaches the cutoff, one instruction at or above it
 confirms the finding. Clearing it requires every instruction to score below
 the cutoff. An inconclusive change appears as an advisory with recovery steps
@@ -1654,10 +1665,11 @@ line sorted by key.
   probabilities. `docs --resample` asks again on purpose.
 - **Nothing derived is stored.** Coverage, status and counts are recomputed
   from the current inputs on every read.
-- **The latest answer of a key wins**, by its recorded time. Merging two
-  branches is the union of their files and needs no resolution.
-- **Reading never fails a run.** A malformed line, a foreign schema or an
-  unreadable file is a miss, reported on stderr.
+- **The latest answer of a key wins** by its recorded time, except for
+  Cloud instruction checks, which keep verdicts paired with their evidence
+  and order forced refreshes by reservation. Branches merge by file union.
+- **Unreadable entries are misses.** A malformed line or unreadable file
+  produces a warning. Readers skip other namespaces.
 
 Google Cloud verdicts and document judgments each use a dedicated ledger
 namespace so older CLIs leave them intact during compaction. Cloud
@@ -1666,8 +1678,9 @@ library, `loadDocumentLedger(dir, client.model)` selects the project's
 model for `replayDocuments(input, ledger)`. Pass `{ model }` as the third
 argument to replay a different project's answers from the same ledger.
 If compaction removes files while a Cloud reader opens them, the reader
-reloads the directory. Repeated changes stop the operation before a live
-scan can resubmit excerpts. Retry once compaction finishes.
+reloads the directory. After three interrupted reads, a Cloud check or
+document scan stops before submitting content. Retry once compaction
+finishes.
 
 `jev-lint ledger compact` folds a ledger's files into one. With
 `--document-manifest`, it prunes obsolete answers to the default question

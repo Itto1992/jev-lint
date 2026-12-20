@@ -28,7 +28,7 @@
  *
  * Three properties the rest of the tool relies on:
  *
- *   - **It never throws.** Missing, unreadable, malformed, wrong schema: all of
+ *   - **Reads tolerate misses.** Missing, unreadable, malformed, wrong schema: all of
  *     them mean "no verdict" and the run continues. A review tool that can
  *     break the build is worse than no review tool.
  *   - **An incomplete entry is a miss, not a zero.** An entry without the
@@ -39,7 +39,9 @@
  *     not in a build-artifact directory.
  */
 import { createHash, randomUUID } from "node:crypto";
-import { statSync } from "node:fs";
+import { lstatSync, mkdirSync, readdirSync, renameSync, statSync } from "node:fs";
+import { join } from "node:path";
+import { setTimeout as wait } from "node:timers/promises";
 import { Ledger, compareOrder, isLedgerTime, type Resolved } from "./ledger.ts";
 import { ruleTextHash } from "./rules.ts";
 import { isCloudModel } from "./jev.ts";
@@ -53,8 +55,9 @@ export function strictVerdictKey(batch: Batch, subject: Subject, scope: StrictCa
     state: batch.state, payload: batch.questions, subject: subject.id })).digest("hex");
 }
 
-export function attributionDigest(model: string, batch: Batch, questions: Question[]): string {
-  return createHash("sha256").update(JSON.stringify(["jev-lint-instructions-1", model, batch.state, questions])).digest("hex");
+export function attributionDigest(model: string, verdict: string, questions: Question[]): string {
+  const checks = questions.map(({ instructions: { subject, ...instructions }, ...question }) => ({ ...question, instructions }));
+  return createHash("sha256").update(JSON.stringify(["jev-lint-instructions-2", model, verdict, checks])).digest("hex");
 }
 
 export const DEFAULT_CACHE_PATH = ".jev-lint/verdicts";
@@ -152,14 +155,6 @@ export function readCacheEntry(raw: unknown): CacheEntry | null {
   return e && typeof e === "object" && typeof e.value === "number" && Number.isFinite(e.value) && typeof e.kind === "string" ? (e as CacheEntry) : null;
 }
 
-let lastRefresh = 0;
-
-export function startInstructionRefresh(): string {
-  const micros = Math.floor((performance.timeOrigin + performance.now()) * 1000);
-  lastRefresh = Math.max(micros, lastRefresh + 1);
-  return `${String(lastRefresh).padStart(16, "0")}-${randomUUID()}`;
-}
-
 function generation(entry: CacheEntry): number {
   const n = entry.instructionGeneration;
   return typeof n === "number" && Number.isSafeInteger(n) && n > 0 ? n : 0;
@@ -184,6 +179,14 @@ function withOrder(row: Resolved<CacheEntry>): Resolved<CacheEntry> {
   return { ...verdictOrder, value: entry };
 }
 
+function confirmedThrough(entry: CacheEntry): number {
+  let highest = -1;
+  for (const score of entry.attribution?.values ?? []) {
+    if (score !== null) highest = Math.max(highest, score);
+  }
+  return Math.min(entry.value, highest);
+}
+
 readCacheEntry.merge = (latest: Resolved<CacheEntry>, earlier?: Resolved<CacheEntry>): Resolved<CacheEntry> => {
   const a = withOrder(latest);
   if (!earlier) return a;
@@ -193,6 +196,31 @@ readCacheEntry.merge = (latest: Resolved<CacheEntry>, earlier?: Resolved<CacheEn
   const left = typeof a.value.instructionRefresh === "string" ? a.value.instructionRefresh : "";
   const right = typeof b.value.instructionRefresh === "string" ? b.value.instructionRefresh : "";
   if (left !== right) return left > right ? a : b;
+  if (a.value.instructionGeneration === 0 && b.value.instructionGeneration === 0) return mergeColdVerdicts(a, b);
+  return mergeAnswers(a, b);
+};
+
+function mergeColdVerdicts(a: Resolved<CacheEntry>, b: Resolved<CacheEntry>): Resolved<CacheEntry> {
+  const byScore = new Map<number, Resolved<CacheEntry>>();
+  for (const row of [a, b]) {
+    const { otherColdVerdicts, ...primary } = row.value;
+    const alternatives = Array.isArray(otherColdVerdicts) ? otherColdVerdicts : [];
+    for (const candidate of [primary, ...alternatives]) {
+      if (!readCacheEntry(candidate) || candidate.kind !== primary.kind) continue;
+      const { value, confidence, kind, verdictOrder, attribution } = candidate;
+      const next = withOrder({ ...row, value: { ...primary, value, confidence, kind, verdictOrder, attribution } });
+      const prior = byScore.get(value);
+      byScore.set(value, prior ? mergeAnswers(next, prior) : next);
+    }
+  }
+  const [winner, ...rest] = [...byScore.values()].sort((x, y) =>
+    confirmedThrough(y.value) - confirmedThrough(x.value) || y.value.value - x.value.value);
+  if (rest.length) winner.value.otherColdVerdicts = rest.map(({ value: { value, confidence, kind, verdictOrder, attribution } }) =>
+    ({ value, confidence, kind, verdictOrder, attribution }));
+  return winner;
+}
+
+function mergeAnswers(a: Resolved<CacheEntry>, b: Resolved<CacheEntry>): Resolved<CacheEntry> {
   const [winner, other] = compareOrder(a, b) >= 0 ? [a, b] : [b, a];
   const base = winner.value.attribution, previous = other.value.attribution;
   if (!previous) return winner;
@@ -206,7 +234,7 @@ readCacheEntry.merge = (latest: Resolved<CacheEntry>, earlier?: Resolved<CacheEn
     }
   }
   return { ...winner, value: { ...winner.value, attribution: { digest: base.digest, values, orders } } };
-};
+}
 
 /**
  * The verdict cache over a {@link Ledger} directory. Since 0.10 the cache is a
@@ -222,6 +250,7 @@ export class Cache {
   misses: number;
   writes: number;
   loadError: string | null;
+  unstable = false;
   private ledger: Ledger<CacheEntry> | null;
 
   constructor(path: string | null = DEFAULT_CACHE_PATH) {
@@ -248,10 +277,53 @@ export class Cache {
     for (let attempt = 1; attempt < 3 && ledger.changedDuringLoad; attempt++) {
       ledger = Ledger.load(path, namespace, readCacheEntry);
     }
+    if (ledger.changedDuringLoad) {
+      cache.unstable = true;
+      cache.loadError = "Verdict cache changed repeatedly while reading. Retry after compaction finishes.";
+      cache.path = null;
+      return cache;
+    }
     cache.ledger = ledger;
     for (const e of ledger.entries()) cache.entries.set(e.key, e.value);
     if (ledger.loadErrors.length) cache.loadError = ledger.loadErrors.slice(0, 3).join("; ");
     return cache;
+  }
+
+  async startInstructionRefresh(): Promise<Partial<CacheEntry>> {
+    if (!this.path) return {};
+    let floor = 0;
+    for (const entry of this.entries.values()) floor = Math.max(floor, generation(entry));
+    const counter = join(this.path, ".jev-lint-refresh");
+    try {
+      mkdirSync(this.path, { recursive: true });
+      try {
+        mkdirSync(counter);
+        mkdirSync(join(counter, "0"));
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+        if (!lstatSync(counter).isDirectory()) throw new Error("invalid counter directory");
+      }
+      for (let attempt = 0; attempt < 12; attempt++) {
+        if (attempt) await wait(5);
+        const markers = readdirSync(counter, { withFileTypes: true });
+        if (!markers.length) continue;
+        const [marker] = markers;
+        if (markers.length !== 1 || !marker.isDirectory() || !/^\d+$/.test(marker.name)) throw new Error("invalid counter");
+        const next = Math.max(floor, Number(marker.name)) + 1;
+        if (!Number.isSafeInteger(next)) throw new Error("counter exhausted");
+        const source = join(counter, marker.name);
+        try {
+          if (readdirSync(source).length) throw new Error("invalid counter contents");
+          renameSync(source, join(counter, String(next)));
+          return { instructionGeneration: next, instructionRefresh: randomUUID() };
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+        }
+      }
+      throw new Error("counter busy");
+    } catch (cause) {
+      throw new Error(`Cannot reserve a Cloud refresh in ${counter} (${(cause as Error).message}). Check the counter directory and retry.`, { cause });
+    }
   }
 
   get(key: string, kind: RuleKind): Answer | null {
@@ -282,8 +354,9 @@ export class Cache {
       at,
     };
     delete entry.verdictOrder;
+    delete entry.otherColdVerdicts;
     const previous = this.entries.get(key);
-    if (previous?.attribution || previous?.instructionGeneration !== undefined) {
+    if (!entry.instructionRefresh && (previous?.attribution || previous?.instructionGeneration !== undefined)) {
       entry.instructionGeneration = generation(previous) + 1;
     }
     this.stage(key, entry);

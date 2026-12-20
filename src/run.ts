@@ -24,7 +24,7 @@ import { resolveSubject, widenCommentCapture } from "./state.ts";
 import { buildExplainQuestion, questionId, readAnswer, readChoice } from "./questions.ts";
 import { planBatches, DEFAULT_BATCH_SIZE } from "./batch.ts";
 import { schedule, planMixed, DEFAULT_RULE_BATCH_CAP, type Schedule } from "./schedule.ts";
-import { Cache, verdictKey, contextKey, strictVerdictKey, attributionDigest, startInstructionRefresh, type StrictCacheScope } from "./cache.ts";
+import { Cache, verdictKey, contextKey, strictVerdictKey, attributionDigest, type StrictCacheScope } from "./cache.ts";
 import { isUsableAnswer } from "./questions.ts";
 import type { RequestControls } from "./request-control.ts";
 import { gate, collect } from "./gate.ts";
@@ -423,8 +423,8 @@ export async function run({
   const commitStats = commits && "commits" in collected ? (collected as { commits: RunResult["commits"] }).commits : undefined;
 
   const cloud = isCloudModel(client?.model);
-  const instructionRefresh = cloud && force && persistTo ? startInstructionRefresh() : undefined;
   const cache = persistTo ? Cache.load(persistTo, client?.model) : new Cache(null);
+  if (cloud && cache.unstable && !dryRun && subjects.length) throw new Error(cache.loadError!);
   // Under `auto` the axis is decided per rule, and the axis is part of what
   // the model saw -- so the cache key needs the axis this subject actually
   // took, not the mode that was requested.
@@ -521,6 +521,8 @@ export async function run({
     };
   }
 
+  const instructionSet = cloud && force && cache.path && toAsk.some(s => s.rule.subject === "change")
+    ? await cache.startInstructionRefresh() : { instructionGeneration: 0 };
   const jev: AskClient = client ?? createLibraryClient({ apiKey, model, ...requestControls });
   const requests = requestSession(jev);
   const errors: RunError[] = [];
@@ -592,7 +594,7 @@ export async function run({
               ? s.key!
               : verdictKey(s.rule, batch.arm, s.text, effectiveAxis(s), s.promoted ? (s.matchText ?? null) : null, contextKey(s, batch.arm, evidence(s)), s.captured);
           cache.set(storeKey, answer, {
-            ...(cloud && s.rule.subject === "change" && { instructionGeneration: force ? 1 : 0, instructionRefresh }),
+            ...(cloud && s.rule.subject === "change" && instructionSet),
             rule: s.rule.id,
             draft: ruleTextHash(s.rule),
             arm: batch.arm,
@@ -917,7 +919,7 @@ async function attributeFindings(
       const checks = directives.map((d, i) => buildDirectiveQuestion(d, `${subject.id}-a${i}`));
       if (cloud?.cache.path && subject.key && checks.length) {
         item.cacheKey = cloud.scope ? strictVerdictKey(batch, subject, cloud.scope) : subject.key;
-        item.digest = attributionDigest(cloud.model, batch, checks);
+        item.digest = attributionDigest(cloud.model, item.cacheKey, checks);
         const cached = !cloud.force && cloud.cache.getAttribution(item.cacheKey, item.digest, checks.length);
         if (cached) item.values = [...cached];
       }

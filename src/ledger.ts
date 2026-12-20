@@ -15,8 +15,8 @@
  *   - **Self-contained entries, one per line, sorted by key.** No aggregate
  *     (counts, coverage, a digest of everything) is stored: those are derived
  *     on every read, and a stored one would be the line every branch edits.
- *   - **The latest answer of a key wins** by its `at` time. A reader can
- *     reconcile partial evidence, so an unanswered instruction in one
+ *   - **The default order is by answer time.** A reader can order
+ *     refreshes and reconcile partial evidence, so an unanswered instruction in one
  *     branch does not erase a confirmation on another.
  *
  * Files accumulate; `compact` folds the ones it read into one file, keeping
