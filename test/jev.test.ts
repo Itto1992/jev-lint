@@ -161,8 +161,26 @@ await testAsync("jev: a refusal releases a pending preparation that ignores its 
   assert.ok(result instanceof JevError && result.status === 401);
 });
 
+for (const Provider of [OpenRouter, Clef, Gemini]) {
+  await testAsync(`jev: an ambient Jev URL matching ${Provider.name} cannot change its refusal policy`, async () => {
+    const previous = process.env.TYPESAFE_BASE_URL;
+    try {
+      const options = { accountId: "account", apiKey: randomUUID(), requestIntervalMs: 0,
+        fetch: async () => Response.json({ error: "denied" }, { status: 403 }) };
+      process.env.TYPESAFE_BASE_URL = new Provider(options).endpointIdentity;
+      const session = requestSession(new Provider(options));
+      await assert.rejects(session.askSplitting({}, request), (e: unknown) =>
+        e instanceof JevError && e.status === 403 && e.kind === "auth");
+      assert.ok(session.refused);
+    } finally {
+      if (previous === undefined) delete process.env.TYPESAFE_BASE_URL;
+      else process.env.TYPESAFE_BASE_URL = previous;
+    }
+  });
+}
+
 await testAsync("jev: a proxy refusal cancels a pending first send and keeps a dispatched answer", async () => {
-  for (const status of [401, 402]) {
+  for (const status of [401, 402, 403]) {
     let sent = 0, finish!: () => void, waiting!: () => void;
     const response = new Promise<void>(resolve => { finish = resolve; });
     const approval = new Promise<void>(resolve => { waiting = resolve; });
@@ -172,7 +190,8 @@ await testAsync("jev: a proxy refusal cancels a pending first send and keeps a d
         if (request === 2) { waiting(); await new Promise<void>(() => {}); }
       },
       fetch: async (_, init) => {
-        if (++sent > 1) return new Response(null, { status });
+        if (++sent > 1) return new Response(null, { status,
+          headers: status === 403 ? { "www-authenticate": 'Bearer error="insufficient_scope"' } : {} });
         await response;
         init!.signal!.throwIfAborted();
         return Response.json({ answers: { q: { type: "noul", noul: 0.9 } } });
@@ -188,6 +207,27 @@ await testAsync("jev: a proxy refusal cancels a pending first send and keeps a d
     assert.ok(failure instanceof JevError && failure.status === status);
     assert.equal(sent, 2);
   }
+});
+
+await testAsync("jev: an explicit proxy Bearer refusal stops dispatch before the body arrives", async () => {
+  const controller = new AbortController();
+  const deadline = setTimeout(() => controller.abort(), 1500);
+  let sent = 0, cancelled = false;
+  const session = requestSession(new Jev({
+    apiKey: randomUUID(), baseUrl: "https://proxy.example.org", signal: controller.signal,
+    fetch: async () => {
+      sent++;
+      return new Response(new ReadableStream({ cancel() { cancelled = true; } }), {
+        status: 403, headers: { "www-authenticate": 'Bearer realm="team", error="invalid_token"' },
+      });
+    },
+  }));
+  try {
+    for (let i = 0; i < 2; i++) await assert.rejects(session.askSplitting({}, request),
+      (e: unknown) => e instanceof JevError && e.kind === "auth" && e.status === 403);
+    assert.equal(sent, 1);
+    assert.ok(cancelled);
+  } finally { clearTimeout(deadline); }
 });
 
 await testAsync("jev: a proxy refusal stops retries during backoff and renewed approval", async () => {
