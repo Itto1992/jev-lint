@@ -24,10 +24,10 @@ import { resolveSubject, widenCommentCapture } from "./state.ts";
 import { buildExplainQuestion, questionId, readAnswer, readChoice } from "./questions.ts";
 import { planBatches, DEFAULT_BATCH_SIZE } from "./batch.ts";
 import { schedule, planMixed, DEFAULT_RULE_BATCH_CAP, type Schedule } from "./schedule.ts";
-import { Cache, verdictKey, contextKey, strictVerdictKey, attributionDigest, type InstructionCheck, type StrictCacheScope } from "./cache.ts";
+import { Cache, verdictKey, contextKey, strictVerdictKey, attributionDigest, selectInstructionVerdict, type InstructionCheck, type StrictCacheScope } from "./cache.ts";
 import { isUsableAnswer } from "./questions.ts";
 import type { RequestControls } from "./request-control.ts";
-import { gate, collect } from "./gate.ts";
+import { gate, collect, decide, type GateOptions } from "./gate.ts";
 import { touchesChange } from "./diff.ts";
 import { splitDirectives, type Directive } from "./directives.ts";
 import { ruleTextHash, cutoffFor, scaleOf, extensionsOf, undeclared as undeclaredLanguages } from "./rules.ts";
@@ -37,7 +37,7 @@ import { commitSubjects, squashSubjects, stagedSubjects } from "./commits.ts";
 import { findTextFiles, textSubjects } from "./text.ts";
 import { FileIndex, isExcludedBy, tryReadFile } from "./files.ts";
 import { resolvePolicySource, type PolicySource } from "./policy-source.ts";
-import { COMPETING_RUN_SCHEMA, INSTRUCTION_RUN_SCHEMA, type InstructionScores } from "./types.ts";
+import { COMPETING_RUN_SCHEMA, INSTRUCTION_RUN_SCHEMA, type InstructionVerdict } from "./types.ts";
 import type {
   CustomLanguages,
   Answer,
@@ -639,7 +639,8 @@ export async function run({
   const saveVerdicts = () => !persistTo || !cache.hasPendingWrites || cache.save({ model: jev.servedModel ?? jev.model });
   saveVerdicts();
 
-  let gated = gate(results, { cutoffs, unsureBelow, loose });
+  const gateOptions = { cutoffs, unsureBelow, loose };
+  let gated = gate(results, gateOptions);
   if (cloud || requests.refused) {
     for (const f of gated.all) if (f.change) f.instructionScores = null;
   }
@@ -649,14 +650,14 @@ export async function run({
     const attribution = requests.refused || cloud ? () => requests : () => requestSession(jev);
     const changes = (cloud || requests.refused) && !scope && results.some(r => r.cached && r.subject.rule.subject === "change")
       ? planFor((cloud ? [...wanted.values()].map(group => group[0]!) : keyed).filter(s => s.rule.subject === "change")) : batches;
-    const evidence = cloud ? { model: jev.model, cache, scope, force, wanted } : null;
+    const evidence = cloud ? { model: jev.model, cache, scope, force, wanted, gateOptions } : null;
     for (const candidates of [gated.findings, forReplay]) {
       if (candidates.length) await attributeFindings(candidates, changes, attribution, reportFailure, evidence);
     }
     // Re-derived rather than patched by hand: the attribution pass can
     // retract a finding, and `collect` is what turns the findings array back
     // into the lists and the counts a report reads (see gate.ts).
-    gated = collect(gated.all, { cutoffs, unsureBelow, loose });
+    gated = collect(gated.all, gateOptions);
   }
   const cacheWriteFailed = cloud && !saveVerdicts();
   if (competing.size) for (const finding of gated.all) {
@@ -880,6 +881,7 @@ async function attributeFindings(
   cloud: {
     model: string; cache: Cache; scope: StrictCacheScope | null; force: boolean;
     wanted: ReadonlyMap<string, Subject[]>;
+    gateOptions: GateOptions;
   } | null,
 ): Promise<void> {
   const byIdentity = new Map<string, Finding>();
@@ -887,15 +889,23 @@ async function attributeFindings(
 
   interface Asked {
     subject: Subject;
-    matches: Finding[];
-    score: number;
+    matches: Array<{ twin: Subject; finding: Finding }>;
     directives: Directive[];
-    values: InstructionScores;
+    verdicts: InstructionVerdict[];
+    pending: InstructionVerdict[];
     cacheKey?: string;
     digest?: string;
   }
 
-  const applyTo = ({ directives, values }: Asked, finding: Finding, skipped: boolean) => {
+  const applyTo = ({ directives, verdicts }: Asked, twin: Subject, finding: Finding, skipped: boolean) => {
+    const chosen = selectInstructionVerdict(verdicts, finding.at)!;
+    if (cloud && chosen.value !== finding.value) {
+      const answer = { value: chosen.value, confidence: chosen.confidence, kind: twin.rule.kind };
+      delete finding.category;
+      delete finding.nextCheck;
+      Object.assign(finding, decide(twin, answer, cloud.gateOptions));
+    }
+    const values = chosen.instructionScores;
     if (cloud || finding.instructionScores !== undefined) finding.instructionScores = values;
     if (!finding.reported) return;
     const at = finding.at;
@@ -919,7 +929,7 @@ async function attributeFindings(
   };
 
   const apply = (item: Asked, skipped = false) => {
-    for (const finding of item.matches) applyTo(item, finding, skipped);
+    for (const { twin, finding } of item.matches) applyTo(item, twin, finding, skipped);
   };
 
   const jobs: Array<{ batch: Batch; asked: Asked[] }> = [];
@@ -928,19 +938,14 @@ async function attributeFindings(
     for (const subject of batch.subjects) {
       if (subject.rule.subject !== "change" || !subject.instructions) continue;
       const twins = cloud?.wanted.get(subject.key!) ?? [subject];
-      const byScore = new Map<number, Finding[]>();
+      const matches: Asked["matches"] = [];
       for (const twin of twins) {
         const finding = byIdentity.get(identify(twin));
-        if (finding?.value == null) continue;
-        const matches = byScore.get(finding.value) ?? [];
-        matches.push(finding);
-        byScore.set(finding.value, matches);
+        if (finding?.value != null) matches.push({ twin, finding });
       }
-      if (!byScore.size) continue;
+      if (!matches.length) continue;
       const directives = splitDirectives(subject.instructions.docs);
-      for (const [score, matches] of byScore) {
-        asked.push({ subject, score, matches, directives, values: directives.map(() => null) });
-      }
+      asked.push({ subject, matches, directives, verdicts: [], pending: [] });
     }
     if (asked.length > 0) jobs.push({ batch, asked });
   }
@@ -954,16 +959,34 @@ async function attributeFindings(
       if (cloud?.cache.path && subject.key && checks.length) {
         item.cacheKey = cloud.scope ? strictVerdictKey(batch, subject, cloud.scope) : subject.key;
         item.digest = attributionDigest(cloud.model, item.cacheKey, checks);
-        const cached = !cloud.force && cloud.cache.getAttribution(item.cacheKey, item.digest, checks.length, item.score);
-        if (cached) item.values = [...cached];
+        if (!cloud.force) {
+          item.verdicts = cloud.cache.instructionVerdicts(item.cacheKey, {
+            digest: item.digest, count: checks.length, maxScore: scaleOf(subject.rule),
+          });
+        }
       }
-      if (!item.values.includes(null)) {
+      const needed = new Set<number>();
+      for (const { finding } of item.matches) {
+        const value = finding.value!;
+        let current = item.verdicts.find(v => v.value === value);
+        if (!current) {
+          current = { value, confidence: finding.confidence, instructionScores: directives.map(() => null) };
+          item.verdicts.push(current);
+        }
+        needed.add(value);
+        if (finding.reported && current.instructionScores.includes(null) &&
+          !current.instructionScores.some(s => s !== null && s >= finding.at)) {
+          for (const other of item.verdicts) if (other.value >= finding.at) needed.add(other.value);
+        }
+      }
+      item.pending = item.verdicts.filter(v => needed.has(v.value) && v.instructionScores.includes(null));
+      if (!item.pending.length) {
         apply(item);
         continue;
       }
       pending.push(item);
       checks.forEach((q, i) => {
-        if (item.values[i] === null) questions[`${subject.id}-a${i}`] = q;
+        if (item.pending.some(v => v.instructionScores[i] === null)) questions[`${subject.id}-a${i}`] = q;
       });
     }
     if (!pending.length) return;
@@ -982,18 +1005,21 @@ async function attributeFindings(
     }
     let incomplete = 0;
     for (const item of pending) {
-      const { subject, values, cacheKey, digest } = item;
-      let updated = false;
-      for (let i = 0; i < values.length; i++) {
-        if (values[i] !== null) continue;
-        const answer = readAnswer(result.response.answers, `${subject.id}-a${i}`, "noul");
-        if (!answer) continue;
-        values[i] = answer.value;
-        updated = true;
+      const { subject, cacheKey, digest } = item;
+      const unanswered = new Set<number>();
+      for (const { value, instructionScores } of item.pending) {
+        let updated = false;
+        for (let i = 0; i < instructionScores.length; i++) {
+          if (instructionScores[i] !== null) continue;
+          const answer = readAnswer(result.response.answers, `${subject.id}-a${i}`, "noul");
+          if (!answer) { unanswered.add(i); continue; }
+          instructionScores[i] = answer.value;
+          updated = true;
+        }
+        if (updated && cacheKey && digest) cloud?.cache.setAttribution(cacheKey, digest, instructionScores, value);
       }
-      if (updated && cacheKey && digest) cloud?.cache.setAttribution(cacheKey, digest, values, item.score);
       apply(item);
-      const missing = values.filter(v => v === null).length;
+      const missing = unanswered.size;
       if (missing > 0) {
         incomplete++;
         if (!result.failure) report(batch, 1, `${subject.id}: ${missing} missing or unusable answer(s)`, "attribute");

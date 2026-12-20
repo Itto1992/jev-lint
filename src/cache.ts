@@ -391,13 +391,13 @@ export class Cache {
     return { value: e.value, confidence: e.confidence ?? null, kind };
   }
 
-  instructionVerdicts(key: string, { digest, count, maxScore }: InstructionCheck): InstructionVerdict[] {
+  instructionVerdicts(key: string, { digest, count, maxScore }: Omit<InstructionCheck, "cutoff">): InstructionVerdict[] {
     const entry = this.entries.get(key);
     if (!entry) return [];
     const others = Array.isArray(entry.otherColdVerdicts) ? entry.otherColdVerdicts : [];
     return [entry, ...others].filter(v => isUsableAnswer(v, entry.kind, maxScore)).map(v => ({
       value: v.value, confidence: v.confidence,
-      instructionScores: proofFor(v, digest, count)?.values ?? Array(count).fill(null),
+      instructionScores: proofFor(v, digest, count)?.values.slice() ?? Array(count).fill(null),
     }));
   }
 

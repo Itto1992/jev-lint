@@ -1357,9 +1357,10 @@ whole-change score combine answers for matching instruction questions.
 If two initial checks return different whole-change scores, each stays
 paired with its own evidence. A rerun prefers the pair that confirms a
 finding at the highest cutoff, breaking ties by whole-change score.
-If no pair confirms a finding at the current cutoff, the run resumes
-the highest whole-change score at or above that cutoff with unanswered
-instructions. Only the missing instructions are requested.
+If no pair confirms a finding at the current cutoff, the run completes
+the pending checks for scores at or above it. Each missing question is
+asked once for that change. Its answer fills only the gaps in the
+corresponding instruction evidence.
 
 A forced refresh starts a new set of answers. With caching enabled, each
 forced change check reserves a number by atomically renaming an empty directory

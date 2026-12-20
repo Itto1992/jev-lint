@@ -1393,6 +1393,43 @@ await testAsync("run: the active Cloud cutoff decides when a competing incomplet
   } finally { rmSync(cwd, { recursive: true, force: true }); }
 });
 
+await testAsync("run: recovery finishes competing above-cutoff checks without reusing another verdict's answers", async () => {
+  const { run, buildRecord } = await import("../src/run.ts");
+  const { cmdReplay } = await import("../src/cli/cmd-replay.ts");
+  const { parseArgs } = await import("../src/cli/args.ts");
+  const cwd = changeFixture();
+  try {
+    const rule = changeRule({ severity: "error" });
+    const opts = { cwd, rules: [rule], paths: [], commits: { range: "HEAD" }, cachePath: join(cwd, "cache") };
+    const high = fakeClient(q => !q.instruction ? 0.95 : String(q.body).includes("left-pad") ? 0.1 : Number.NaN);
+    const lower = fakeClient(q => !q.instruction ? 0.8 : String(q.body).includes("left-pad") ? Number.NaN : 0.2);
+    const retry = fakeClient(q => String(q.body).includes("left-pad") ? 0.9 : 0.1);
+    high.model = lower.model = retry.model = "google-cloud:gemini-decision-2@lint-project";
+    const { dispatched, release } = pauseRequests(high);
+    const late = run({ ...opts, client: high });
+    await Promise.race([dispatched, late.then(() => assert.fail("missing cold lookup"))]);
+    try {
+      assert.equal((await run({ ...opts, client: lower })).findings[0]?.category, "advisory");
+    } finally { release(); }
+    assert.equal((await late).findings[0]?.category, "advisory");
+    const completed = await run({ ...opts, client: retry, recordInstructions: true });
+    assert.ok(blocks(completed.findings, "error"));
+    assert.equal(completed.findings[0]?.value, 0.8);
+    assert.deepEqual(completed.findings[0]?.instructionScores, [0.9, 0.2]);
+    assert.deepEqual((await run({ ...opts, client: retry })).findings, completed.findings);
+    const strict = await run({ ...opts, client: retry, cutoffs: { [rule.id]: 0.85 } });
+    assert.equal(strict.stats.reported, 0);
+    assert.equal(strict.stats.missing, 0);
+    assert.equal(retry.asked.length, 2);
+    assert.equal(retry.spent.calls, 1);
+    const path = join(cwd, "completed.json");
+    writeFileSync(path, JSON.stringify(buildRecord(completed, { arm: null, cutoffs: {}, unsureBelow: null })));
+    const replay = (at: number) => cmdReplay(parseArgs([path, "--at", `${rule.id}=${at}`], { color: false }), () => {}, () => {});
+    assert.equal(replay(0.5), 1);
+    assert.equal(replay(0.85), 0);
+  } finally { rmSync(cwd, { recursive: true, force: true }); }
+});
+
 for (const warmStart of [false, true]) {
   const start = warmStart ? "warm" : "cold";
   for (const partial of [false, true]) {
