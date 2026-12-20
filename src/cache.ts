@@ -223,6 +223,7 @@ export class Cache {
   misses: number;
   writes: number;
   loadError: string | null;
+  unstable = false;
   private ledger: Ledger<CacheEntry> | null;
 
   constructor(path: string | null = DEFAULT_CACHE_PATH) {
@@ -248,6 +249,12 @@ export class Cache {
     let ledger = Ledger.load(path, namespace, readCacheEntry);
     for (let attempt = 1; attempt < 3 && ledger.changedDuringLoad; attempt++) {
       ledger = Ledger.load(path, namespace, readCacheEntry);
+    }
+    if (ledger.changedDuringLoad) {
+      cache.unstable = true;
+      cache.loadError = "Verdict cache changed repeatedly while reading. Retry after compaction finishes.";
+      cache.path = null;
+      return cache;
     }
     cache.ledger = ledger;
     for (const e of ledger.entries()) cache.entries.set(e.key, e.value);

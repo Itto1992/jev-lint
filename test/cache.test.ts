@@ -4,11 +4,11 @@ import { syncBuiltinESMExports } from "node:module";
 import { mock } from "node:test";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Cache, CACHE_SCHEMA, readCacheEntry, verdictKey, contextKey } from "../src/cache.ts";
+import { Cache, CACHE_SCHEMA, CLOUD_CACHE_SCHEMA, readCacheEntry, verdictKey, contextKey } from "../src/cache.ts";
 import { Ledger, LEDGER_SCHEMA } from "../src/ledger.ts";
 import type { Answer, StateArm } from "../src/types.ts";
-import { scoreRule, subjectOf, answer } from "./builders.ts";
-import { test } from "./harness.ts";
+import { scoreRule, subjectOf, answer, fakeClient } from "./builders.ts";
+import { test, testAsync } from "./harness.ts";
 
 function writeVersion(dir: string, file: string, at: string, value: number, generation: number, scores: (number | null)[]): void {
   const entry = { value, kind: "noul", confidence: null, at, instructionGeneration: generation,
@@ -183,6 +183,41 @@ test("cache: a reader keeps instruction checks when compaction replaces the list
       assert.deepEqual(snapshot.getAttribution("same", "context", 2), [0.9, null]);
       assert.equal(snapshot.loadError, null);
     } finally { overlapping.mock.restore(); syncBuiltinESMExports(); }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+await testAsync("cache: repeated Cloud compaction prevents judging or saving from a partial ledger", async () => {
+  const { run } = await import("../src/run.ts");
+  const dir = mkdtempSync(join(tmpdir(), "jev-unstable-"));
+  try {
+    const client = fakeClient(() => 0.1);
+    client.model = "google-cloud:gemini-decision-2@lint-project";
+    const path = join(dir, "cache");
+    const initial = Cache.load(path, client.model);
+    initial.set("stored", { value: 0.9, confidence: null, kind: "noul" });
+    assert.ok(initial.save());
+    const ledger = Ledger.load(path, CLOUD_CACHE_SCHEMA, readCacheEntry);
+    writeFileSync(join(dir, "a.ts"), "export function f() { return 1; }\n");
+    const list = fs.readdirSync;
+    let remaining = 10;
+    const overlapping = mock.method(fs, "readdirSync", (file: string, ...args: unknown[]) => {
+      const names = Reflect.apply(list, fs, [file, ...args]);
+      if (file === path && remaining-- > 0) ledger.compact();
+      return names;
+    });
+    try {
+      syncBuiltinESMExports();
+      const snapshot = Cache.load(path, client.model);
+      assert.match(snapshot.loadError ?? "", /retry/i);
+      snapshot.set("extra", { value: 0.2, confidence: null, kind: "noul" });
+      assert.equal(snapshot.save(), false);
+      const rules = [scoreRule({ rule: { kind: "function_declaration" } })];
+      await assert.rejects(run({ rules, paths: ["a.ts"], cwd: dir, cachePath: path, client }), /retry/i);
+      assert.equal(client.spent.calls, 0);
+    } finally { overlapping.mock.restore(); syncBuiltinESMExports(); }
+    const recovered = Cache.load(path, client.model);
+    assert.equal(recovered.get("stored", "noul")?.value, 0.9);
+    assert.equal(recovered.get("extra", "noul"), null);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
