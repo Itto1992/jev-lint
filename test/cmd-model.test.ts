@@ -453,6 +453,35 @@ await testAsync("cmd-model: Google Cloud holds queued sends until a JSON-labeled
   });
 });
 
+await testAsync("cmd-model: Google Cloud recognizes explicit Bearer refusals across challenges and parameter orders", async () => {
+  await project(async () => {
+    stubAdc();
+    for (const [challenge, refused] of [
+      ['Bearer realm="cloud", scope="predict", error="insufficient_scope"', true],
+      ['Basic realm="proxy", bEaReR scope="read,write", ERROR = invalid_token', true],
+      ['Bearer error_description="proxy, \\"denied\\"", error="invalid_token"', true],
+      ['Bearer realm="cloud", Basic realm="proxy", error="invalid_token"', false],
+      ['Bearer error_description="proxy, error=invalid_token, denied"', false],
+      ['Basic realm="proxy", error="insufficient_scope"', false],
+      ['Bearer error="invalid_request"', false],
+    ] as const) {
+      let sent = 0;
+      const session = requestSession(new Gemini({ cloudProject: "lint-project", model: "gemini-decision-2",
+        fetch: async () => {
+          if (++sent > 1) return cleanBatch();
+          return new Response(new ReadableStream({ start(controller) { controller.error(new Error("interrupted")); } }),
+            { status: 403, headers: { "www-authenticate": challenge } });
+        },
+      }));
+      const questions = { n: { type: "noul" as const, instructions: {}, criteria: { true: "yes", false: "no" } } };
+      await assert.rejects(session.askSplitting({}, questions), /403/);
+      if (refused) await assert.rejects(session.askSplitting({}, questions), /403/);
+      else assert.ok((await session.askSplitting({}, questions)).answers?.n);
+      assert.equal(sent, refused ? 1 : 2, challenge);
+    }
+  });
+});
+
 await testAsync("cmd-model: Google Cloud bounds stalled 403 reads even when cancellation never settles", async () => {
   await project(async () => {
     stubAdc();
