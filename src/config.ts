@@ -570,32 +570,37 @@ export function cloudGrant(hook: string): string {
 const findGrant = `grant=$(git rev-parse --git-path "${cloudGrant('${hook##*/}')}" 2>/dev/null) || grant=`;
 const requireStableHook = 'if [ -n "$grant" ] && [ -e "$grant.lock" ]; then echo "jev-lint: hook update in progress or interrupted ($grant.lock)" >&2; exit 2; fi';
 const hasUpstream = "git rev-parse --abbrev-ref '@{upstream}' >/dev/null 2>&1";
-const hookVersion = '$(git hash-object --no-filters -- "$hook")';
 const trackHook = [
-  'active=;',
+  'active=; script="$hook"; permission="$grant";',
   'if [ -n "$grant" ] && [ -w "${grant%/*}" ] && mkdir "$grant.run.$$" 2>/dev/null; then active="$grant.run.$$";',
-  'elif mkdir "$hook.run.$$" 2>/dev/null; then active="$hook.run.$$";',
-  `else selected=${hookVersion} || exit 2; fi;`,
-  `if [ -n "$active" ]; then trap 'rmdir "$active"' 0; fi;`,
+  'elif mkdir "$hook.run.$$" 2>/dev/null; then active="$hook.run.$$"; fi;',
+  `if [ -n "$active" ]; then trap 'rmdir "$active"' 0; else`,
+  'scratch=$(mktemp -d "${TMPDIR:-/tmp}/jev-lint.XXXXXXXX") || exit 2;',
+  'script="$scratch/${hook##*/}"; permission="$scratch/approval";',
+  `trap 'rm -f "$script" "$permission"; rmdir "$scratch"' 0;`,
+  'cp "$hook" "$script" && [ -x "$script" ] || exit 2;',
+  'if [ -f "$grant" ]; then cp "$grant" "$permission" || exit 2; fi; fi;',
   requireStableHook,
 ].join(" ");
 
 const runApiKeyHook = [
   'unset JEV_LINT_CLOUD_HOOK;',
   apiKeyHookEnvironment.replaceAll("\n", "; ") + ";",
-  '"$hook" "$@" || exit $?;',
+  '"$script" "$@" || exit $?;',
   'if [ -z "$active" ]; then',
   requireStableHook + ";",
-  `if [ "$selected" != "${hookVersion}" ]; then echo "jev-lint: hook changed during review, retry" >&2; exit 2; fi; fi;`,
+  'if [ ! -x "$hook" ] || ! cmp -s "$script" "$hook"; then echo "jev-lint: hook changed during review, retry" >&2; exit 2; fi;',
+  'if [ -f "$grant" ] || [ -f "$permission" ]; then',
+  'cmp -s "$permission" "$grant" || { echo "jev-lint: Cloud permission changed during review, retry" >&2; exit 2; }; fi; fi;',
   'exit 0',
 ].join(" ");
 
 const runApprovedHook = [
   `if [ "\${hook##*/}" = pre-push ] && [ -f "$grant" ] && ! ${hasUpstream} && cmp -s "$grant" "$hook"; then exit 0; fi;`,
   trackHook + ";",
-  'if [ -f "$grant" ]; then',
-  'approved=$(cat "$grant" && printf .) || exit 2;',
-  'if printf %s "${approved%.}" | cmp -s - "$hook"; then',
+  'if [ -f "$permission" ]; then',
+  'approved=$(cat "$permission" && printf .) || exit 2;',
+  'if printf %s "${approved%.}" | cmp -s - "$script"; then',
   requireStableHook + ";",
   'if [ "$active" != "$grant.run.$$" ]; then [ -n "$JEV_LINT_GOOGLE_CLOUD_PROJECT" ] || exit 0;',
   'echo "jev-lint: cannot register an active Cloud review ($grant)" >&2; exit 2; fi;',

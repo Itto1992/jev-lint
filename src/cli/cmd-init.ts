@@ -2,7 +2,7 @@
  * `jev-lint init`: a starter config, or a git hook.
  */
 import { execFileSync } from "node:child_process";
-import { existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { accessSync, constants, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { CONFIG_NAMES, cloudGrant, customHookCommand, hookShim, initialConfig, initialHook, initialPushHook, isLegacyShim } from "../config.ts";
 import { API_KEY_VARS, fromEnv } from "../jev.ts";
@@ -58,6 +58,8 @@ export function cmdInit(opts: Options, out: Log, log: Log): number {
 
 type HookChange = { path: string; dir: string; previous: string | null };
 
+class IncompleteHookRollback extends Error {}
+
 function cleanHookDirectory(dir: string, log: Log) {
   try { rmSync(dir, { recursive: true, force: true }); }
   catch (error) { log(`could not remove temporary directory ${dir}: ${String(error).slice(0, 160)}`); }
@@ -75,18 +77,20 @@ function rollbackHookFiles(pending: HookChange[], log: Log) {
       failed.push(path);
     }
   }
-  if (failed.length) throw new Error(`could not restore ${failed.join(", ")}`);
+  if (failed.length) throw new IncompleteHookRollback(`could not restore ${failed.join(", ")}`);
 }
 
 function installHookFile(path: string, contents: string | null, mode: number, replace: boolean, log: Log, pending?: HookChange[]) {
-  const dir = mkdtempSync(join(dirname(path), ".jev-lint-"));
+  const dir = mkdtempSync(join(dirname(path), `.${basename(path)}.init-${process.pid}-`));
   const previous = pending && replace ? join(dir, "previous") : null;
   try {
+    if (mode & 0o111) writeFileSync(join(dir, ".gitignore"), "*\n", { flag: "wx" });
     if (previous) linkSync(path, previous);
     if (contents === null) rmSync(path);
     else {
       const temp = join(dir, "hook");
       writeFileSync(temp, contents, { mode, flag: "wx" });
+      if (mode & 0o111) accessSync(temp, constants.X_OK);
       if (replace) renameSync(temp, path);
       else linkSync(temp, path);
     }
@@ -122,32 +126,43 @@ export function cmdInitHook(opts: Options, out: Log, log: Log, which: "pre-commi
   }
   const grantLock = `${grant}.lock`;
   const repairLock = join(root, ".jev-lint", "hooks", `.${which}.lock`);
-  const acquire = (path: string) => installHookFile(path, `${process.pid}\n`, 0o600, false, log);
   let lock = grantLock;
   try {
-    try { acquire(grantLock); }
+    try { installHookFile(grantLock, `${process.pid}\n`, 0o600, false, log); }
     catch (error) {
       if (opts.cloudHook || !["EACCES", "EPERM", "EROFS"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
       lock = repairLock;
       mkdirSync(dirname(lock), { recursive: true });
-      acquire(lock);
+      mkdirSync(lock, { mode: 0o700 });
     }
   } catch (error) {
     log(`could not lock ${which} at ${lock}: ${String(error).slice(0, 160)}`);
     return 2;
   }
+  const readOnly = lock === repairLock;
+  let result = 2;
   try {
-    const readOnly = lock === repairLock;
     const otherLock = readOnly ? grantLock : repairLock;
-    let result = 2;
-    if (lstatSync(otherLock, { throwIfNoEntry: false })) log(`Cannot update ${which} while ${otherLock} exists.`);
-    else result = installHook(opts, out, log, which, { root, hooksDir, grant, readOnly });
-    rmSync(lock, { force: true });
-    return result;
+    const competing = lstatSync(otherLock, { throwIfNoEntry: false });
+    const granted = !!lstatSync(grant, { throwIfNoEntry: false });
+    const revoking = !readOnly && !opts.cloudHook && opts.force && granted;
+    if (competing && !revoking) log(`Cannot update ${which} while ${otherLock} exists.`);
+    else result = installHook(opts, out, log, which, { root, hooksDir, grant, granted, readOnly });
   } catch (error) {
-    log(`hook update incomplete, check ${lock} before reinstalling: ${String(error).slice(0, 160)}`);
+    if (error instanceof IncompleteHookRollback) {
+      log(`hook update incomplete, check ${lock} before reinstalling: ${error.message}`);
+      return 2;
+    }
+    log(`could not install ${which}: ${String(error).slice(0, 160)}`);
+  }
+  try {
+    if (readOnly) rmdirSync(lock);
+    else rmSync(lock, { force: true });
+  } catch (error) {
+    log(`could not release ${lock}: ${String(error).slice(0, 160)}`);
     return 2;
   }
+  return result;
 }
 
 function activeHookRun(path: string): string | undefined {
@@ -160,7 +175,7 @@ function activeHookRun(path: string): string | undefined {
 }
 
 function installHook(opts: Options, out: Log, log: Log, which: "pre-commit" | "pre-push",
-  { root, hooksDir, grant, readOnly }: { root: string; hooksDir: string; grant: string; readOnly: boolean }): number {
+  { root, hooksDir, grant, granted, readOnly }: { root: string; hooksDir: string; grant: string; granted: boolean; readOnly: boolean }): number {
   const bodyDir = join(root, ".jev-lint", "hooks");
   const body = join(bodyDir, which);
   const shimPath = join(hooksDir, which);
@@ -168,7 +183,6 @@ function installHook(opts: Options, out: Log, log: Log, which: "pre-commit" | "p
 
   const bodyExists = existsSync(body);
   const shim = hookShim();
-  const granted = existsSync(grant);
   let installed: string | undefined;
   try {
     const file = lstatSync(shimPath, { throwIfNoEntry: false });
@@ -200,7 +214,7 @@ function installHook(opts: Options, out: Log, log: Log, which: "pre-commit" | "p
   const pending: HookChange[] = [];
   try {
     if (opts.cloudHook || granted) {
-      const active = activeHookRun(grant) ?? activeHookRun(body);
+      const active = activeHookRun(grant) ?? (opts.cloudHook && activeHookRun(body));
       if (active) {
         log(`Cannot update ${which} while a hook is active. After an interruption, verify that the hook and its reviews have stopped before removing ${active}.`);
         return 2;
@@ -213,6 +227,22 @@ function installHook(opts: Options, out: Log, log: Log, which: "pre-commit" | "p
       if (opts.cloudHook ? tracked !== generate(true) : tracked.includes("--cloud-hook")) {
         log(`${relBody} does not match the requested --cloud-hook setting. Review the file and repeat init with the matching mode or --force to replace it.`);
         return 2;
+      }
+    }
+    if (opts.cloudHook) {
+      if (shimIsOurs) {
+        try { accessSync(shimPath, constants.X_OK); }
+        catch {
+          log(`Restore execute permission with chmod +x on ${shimPath} before enabling Cloud.`);
+          return 2;
+        }
+      }
+      if (!writeBody) {
+        try { accessSync(body, constants.X_OK); }
+        catch {
+          log(`${relBody} needs execute permission. Run chmod +x ${relBody} or repeat init with --force.`);
+          return 2;
+        }
       }
     }
     if (writeShim) mkdirSync(hooksDir, { recursive: true });
