@@ -1,5 +1,6 @@
 import { strict as assert } from "node:assert";
-import { createModelClient, modelSpec, modelCachePath, modelRules } from "../src/model.ts";
+import { randomUUID } from "node:crypto";
+import { createLibraryClient, createModelClient, modelSpec, modelCachePath, modelRules } from "../src/model.ts";
 import { readFileSync } from "node:fs";
 import { discoverEvals, loadSuite, scoreEval } from "../src/evals.ts";
 import { ruleTextHash } from "../src/rules.ts";
@@ -43,6 +44,22 @@ test("model: native caches cannot read Jev verdicts or another model's cache", (
 test("model: invalid native IDs and endpoint overrides fail before requests", () => {
   assert.throws(() => modelSpec("openrouter:unknown/model"), /unknown.*model/i);
   assert.throws(() => createModelClient({ model: "openrouter:liquid/d1.2-ultra", baseUrl: "https://example.com", apiKey: "fixture" }), /base.url|endpoint/i);
+});
+
+test("model: environment-selected Cloud validates the same credentials as an explicit selector", () => {
+  const previous = process.env;
+  const model = "google-cloud:gemini-decision-2", apiKey = randomUUID();
+  try {
+    process.env = { ...previous, JEV_LINT_MODEL: model, JEV_LINT_GOOGLE_CLOUD_PROJECT: "lint-project" };
+    for (const create of [createLibraryClient, createModelClient]) {
+      assert.throws(() => create({ apiKey }), /Google Cloud.*API key/i);
+      assert.throws(() => create({ model, apiKey }), /Google Cloud.*API key/i);
+      assert.equal(create().model, "google-cloud:gemini-decision-2@lint-project");
+      assert.equal(create({ model: "jev-1.14.0", apiKey }).model, "jev-1.14.0");
+    }
+    process.env.JEV_LINT_MODEL = "google:gemini-decision-2";
+    assert.equal(createModelClient({ apiKey }).model, "jev-1.14.0");
+  } finally { process.env = previous; }
 });
 
 test("model: ambient router settings cannot redirect an explicitly supplied direct API key", () => {

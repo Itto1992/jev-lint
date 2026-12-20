@@ -143,6 +143,12 @@ await testAsync("run: Google Cloud uses Decision 2 through ADC and rejects expli
     assert.equal(result.stats.missing, 0);
     assert.equal(result.findings.length, 0);
     assert.equal((await run(options)).cachedCount, 1);
+    process.env.JEV_LINT_MODEL = options.model;
+    const ambient = { ...options, model: null };
+    assert.equal((await run(ambient)).cachedCount, 1);
+    for (const dryRun of [true, false]) {
+      await assert.rejects(run({ ...ambient, apiKey: randomUUID(), dryRun }), /Google Cloud.*API key/i);
+    }
     assert.equal(sent, 1);
   } finally {
     process.env = original; globalThis.fetch = transport; rmSync(cwd, { recursive: true, force: true });

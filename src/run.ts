@@ -394,10 +394,9 @@ export async function run({
   honorSuppressions = true,
 }: RunOptions): Promise<RunResult> {
   const started = Date.now();
-  // The CLI supplies a configured client. An explicit library key without
-  // a model stays with Jev regardless of the process's provider settings.
   if (!client) {
-    const requested = apiKey === null ? resolveModel(model) : model;
+    const resolved = resolveModel(model);
+    const requested = apiKey === null || isCloudModel(resolved) ? resolved : model;
     if (isGoogleSelection(requested)) {
       cachePath = modelCachePath(cachePath, requested);
       rules = modelRules(rules, requested);
