@@ -96,6 +96,35 @@ await testAsync("cmd-ledger: compact keeps one file of the manifest's live answe
   });
 });
 
+await testAsync("cmd-ledger: an older verdict compactor leaves partial Cloud instruction answers intact", async () => {
+  await inProject(async (cwd, cli) => {
+    const dir = join(cwd, "verdicts");
+    const model = "google-cloud:gemini-decision-2@project-alpha";
+    const load = () => Cache.load(dir, model);
+    const initial = load();
+    initial.set("change", { value: 0.9, kind: "noul", confidence: null });
+    assert.ok(initial.save({ model }));
+    const first = load(), second = load();
+    first.setAttribution("change", "context", [0.9, null]);
+    second.setAttribution("change", "context", [null, 0.1]);
+    assert.ok(first.save({ model }));
+    assert.ok(second.save({ model }));
+    const legacy = Ledger.load(dir, "jev-lint-cache-4", value => value);
+    legacy.compact();
+    const check = () => {
+      const cache = load();
+      assert.equal(cache.get("change", "noul")?.value, 0.9);
+      assert.deepEqual(cache.getAttribution("change", "context", 2), [0.9, 0.1]);
+    };
+    check();
+    const result = await cli(["ledger", "compact", "--ledger", dir, "--json"]);
+    assert.equal(result.code, 0, result.log);
+    assert.equal(JSON.parse(result.out).kept, 1);
+    assert.equal(readdirSync(dir).length, 1);
+    check();
+  });
+});
+
 await testAsync("cmd-ledger: an older CLI pruning all its document answers cannot remove Cloud answers", async () => {
   await inProject(async (cwd, cli) => {
     const client = answering("supports", "google-cloud:gemini-decision-2@project-alpha");

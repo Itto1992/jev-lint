@@ -42,6 +42,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { statSync } from "node:fs";
 import { Ledger, compareOrder, isLedgerTime, type Resolved } from "./ledger.ts";
 import { ruleTextHash } from "./rules.ts";
+import { isCloudModel } from "./jev.ts";
 import { validInstructionScores } from "./questions.ts";
 import type { Answer, Batch, CacheEntry, Grouping, InstructionScores, LedgerOrder, Question, Rule, RuleKind, StateArm, Subject } from "./types.ts";
 
@@ -69,6 +70,11 @@ export const OLD_CACHE_PATH = ".jev-lint-cache.json";
  * carrying its dead weight forever.
  */
 export const CACHE_SCHEMA = "jev-lint-cache-4";
+export const CLOUD_CACHE_SCHEMA = "jev-lint-google-cloud-cache-1";
+
+export function cacheNamespace(model?: string | null): string {
+  return isCloudModel(model) ? CLOUD_CACHE_SCHEMA : CACHE_SCHEMA;
+}
 
 /**
  * What a subject's question shows beyond its text, at this arm: the part of
@@ -228,7 +234,7 @@ export class Cache {
     this.ledger = null;
   }
 
-  static load(path: string = DEFAULT_CACHE_PATH): Cache {
+  static load(path: string = DEFAULT_CACHE_PATH, model?: string | null): Cache {
     const cache = new Cache(path);
     try {
       if (statSync(path).isFile()) {
@@ -237,9 +243,10 @@ export class Cache {
         return cache;
       }
     } catch { /* missing: an empty ledger */ }
-    let ledger = Ledger.load(path, CACHE_SCHEMA, readCacheEntry);
+    const namespace = cacheNamespace(model);
+    let ledger = Ledger.load(path, namespace, readCacheEntry);
     for (let attempt = 1; attempt < 3 && ledger.changedDuringLoad; attempt++) {
-      ledger = Ledger.load(path, CACHE_SCHEMA, readCacheEntry);
+      ledger = Ledger.load(path, namespace, readCacheEntry);
     }
     cache.ledger = ledger;
     for (const e of ledger.entries()) cache.entries.set(e.key, e.value);
@@ -317,7 +324,7 @@ export class Cache {
   save({ model = null }: { model?: string | null } = {}): boolean {
     if (!this.path) return false;
     try {
-      const ledger = this.ledger ?? Ledger.load(this.path, CACHE_SCHEMA, readCacheEntry);
+      const ledger = this.ledger ?? Ledger.load(this.path, cacheNamespace(model), readCacheEntry);
       this.ledger = ledger;
       // A key the ledger cannot hold is one lost verdict, not a lost save.
       for (const [key, entry] of this.pending) {

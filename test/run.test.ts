@@ -1313,10 +1313,10 @@ await testAsync("run: Cloud rechecks stale, incomplete or invalid cached directi
     const options = { cwd, rules: [changeRule({ severity: "error" })], paths: [], commits: { range: "HEAD" }, client, cachePath };
     const first = await run(options);
     const key = first.subjects[0]!.key!;
-    const seed = Cache.load(cachePath).entries.get(key)!;
+    const seed = Cache.load(cachePath, client.model).entries.get(key)!;
     const digest = seed.attribution!.digest;
     for (const attribution of [undefined, { digest: "stale", values: [0, 0] }, { digest, values: [0] }, { digest, values: [-1, 0] }]) {
-      const cache = Cache.load(cachePath);
+      const cache = Cache.load(cachePath, client.model);
       cache.set(key, seed, { ...seed, attribution });
       assert.ok(cache.save());
       client.asked.length = 0;

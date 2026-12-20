@@ -424,7 +424,7 @@ export async function run({
 
   const cloud = isCloudModel(client?.model);
   const instructionRefresh = cloud && force && persistTo ? startInstructionRefresh() : undefined;
-  const cache = persistTo ? Cache.load(persistTo) : new Cache(null);
+  const cache = persistTo ? Cache.load(persistTo, client?.model) : new Cache(null);
   // Under `auto` the axis is decided per rule, and the axis is part of what
   // the model saw -- so the cache key needs the axis this subject actually
   // took, not the mode that was requested.

@@ -1574,8 +1574,9 @@ line sorted by key.
 - **Reading never fails a run.** A malformed line, a foreign schema or an
   unreadable file is a miss, reported on stderr.
 
-Google Cloud document judgments use a separate namespace in the same
-directory so older CLIs leave them intact during compaction. In the
+Google Cloud verdicts and document judgments each use a dedicated ledger
+namespace so older CLIs leave them intact during compaction. Cloud
+document judgments share a directory with other providers. In the
 library, `loadDocumentLedger(dir, client.model)` selects the project's
 model for `replayDocuments(input, ledger)`. Pass `{ model }` as the third
 argument to replay a different project's answers from the same ledger.

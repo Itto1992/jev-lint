@@ -9,7 +9,7 @@
  */
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { CACHE_SCHEMA, readCacheEntry } from "../cache.ts";
+import { CACHE_SCHEMA, CLOUD_CACHE_SCHEMA, cacheNamespace, readCacheEntry } from "../cache.ts";
 import { answeringModel } from "../model.ts";
 import { DEFAULT_DOCUMENT_LEDGER, DOCUMENT_QUESTION_DIGEST, documentJudgmentKey, loadDocumentLedger, parseDocumentManifest, prepareDocuments } from "../documents.ts";
 import { Ledger } from "../ledger.ts";
@@ -68,7 +68,12 @@ export function cmdLedger(opts: Options, out: Log, log: Log, { baseDir, cachePat
       } else {
         const dir = opts.ledger ? resolve(opts.ledger) : cachePath;
         if (!dir) throw new Error("the verdict cache is disabled; name a ledger with --ledger");
-        const verdicts = Ledger.load(dir, CACHE_SCHEMA, readCacheEntry);
+        const namespace = cacheNamespace(opts.model);
+        let verdicts = Ledger.load(dir, namespace, readCacheEntry);
+        if (!verdicts.sources.length && opts.ledger) {
+          const alternate = namespace === CACHE_SCHEMA ? CLOUD_CACHE_SCHEMA : CACHE_SCHEMA;
+          verdicts = Ledger.load(dir, alternate, readCacheEntry);
+        }
         // A directory of document judgments compacts too; without a manifest it only loses duplicates.
         summary = verdicts.sources.length
           ? run(verdicts, null, opts.dryRun)
