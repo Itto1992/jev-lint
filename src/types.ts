@@ -672,6 +672,9 @@ export interface Batch {
 
 // ------------------------------------------------------------------ findings
 
+export type InstructionScores = (number | null)[];
+export const INSTRUCTION_RUN_SCHEMA = "jev-lint-run-2";
+
 export interface Finding {
   matchStartByte?: number;
   matchEndByte?: number;
@@ -732,7 +735,7 @@ export interface Finding {
    * is retracted rather than printed, so this is never empty.
    */
   violates?: Array<{ file: string; line: number; breadcrumb: string; body: string; value: number }>;
-  instructionScores?: number[] | null;
+  instructionScores?: InstructionScores | null;
 }
 
 export interface GateStats {
@@ -784,7 +787,7 @@ export interface GateResult {
 
 export interface CacheEntry {
   value: number;
-  attribution?: { digest: string; values: number[] };
+  attribution?: { digest: string; values: InstructionScores };
   confidence: number | null;
   kind: RuleKind;
   rule?: string;

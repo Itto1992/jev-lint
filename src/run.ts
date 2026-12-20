@@ -37,6 +37,7 @@ import { commitSubjects, squashSubjects, stagedSubjects } from "./commits.ts";
 import { findTextFiles, textSubjects } from "./text.ts";
 import { FileIndex, isExcludedBy, tryReadFile } from "./files.ts";
 import { resolvePolicySource, type PolicySource } from "./policy-source.ts";
+import { INSTRUCTION_RUN_SCHEMA, type InstructionScores } from "./types.ts";
 import type {
   CustomLanguages,
   Answer,
@@ -295,6 +296,7 @@ export async function collectSubjects({
  */
 export interface RunOptions {
   honorSuppressions?: boolean;
+  recordInstructions?: boolean;
   policyRef?: string | null;
   strictCache?: StrictCacheScope | null;
   requestControls?: RequestControls;
@@ -386,6 +388,7 @@ export async function run({
   onProgress = null,
   client = null,
   explain = false,
+  recordInstructions = false,
   loose = null,
   commits = null,
   policyRef = null,
@@ -614,15 +617,19 @@ export async function run({
   results.push(...asked);
 
   let gated = gate(results, { cutoffs, unsureBelow, loose });
-  if (cloud) {
-    for (const f of gated.all) if (f.change && !f.reported) f.instructionScores = null;
+  if (cloud || requests.refused) {
+    for (const f of gated.all) if (f.change) f.instructionScores = null;
   }
-  if (gated.findings.length > 0) {
+  const forReplay = cloud && recordInstructions
+    ? gated.all.filter(f => f.change && !f.reported && f.value != null) : [];
+  if (gated.findings.length || forReplay.length) {
     const attribution = requests.refused || cloud ? () => requests : () => requestSession(jev);
-    const changes = cloud && !scope && results.some(r => r.cached && r.subject.rule.subject === "change")
+    const changes = (cloud || requests.refused) && !scope && results.some(r => r.cached && r.subject.rule.subject === "change")
       ? planFor(keyed.filter(s => s.rule.subject === "change")) : batches;
-    await attributeFindings(gated.findings, changes, attribution, reportFailure, cutoffs,
-      cloud ? { model: jev.model, cache, scope, force } : null);
+    const evidence = cloud ? { model: jev.model, cache, scope, force } : null;
+    for (const candidates of [gated.findings, forReplay]) {
+      if (candidates.length) await attributeFindings(candidates, changes, attribution, reportFailure, cutoffs, evidence);
+    }
     // Re-derived rather than patched by hand: the attribution pass can
     // retract a finding, and `collect` is what turns the findings array back
     // into the lists and the counts a report reads (see gate.ts).
@@ -804,8 +811,8 @@ function buildDirectiveQuestion(directive: Directive, id: string): Question {
 }
 
 /**
- * The attribution pass: for every reported `subject: change` finding, which
- * of the instruction documents' own directives it is about.
+ * The attribution pass identifies the directives behind a change verdict.
+ * Cloud recordings also need the answers below the current cutoff for replay.
  *
  * The verdict pass answers "this change breaks an instruction" over the
  * whole document, which is cheap and names nothing a reader can act on. This
@@ -815,7 +822,7 @@ function buildDirectiveQuestion(directive: Directive, id: string): Question {
  * at or over the rule's own cutoff to the finding as `violates`,
  * strongest first.
  *
- * A finding left with no directive over the cutoff is retracted: `messageId`
+ * A finding with all directives below the cutoff is retracted: `messageId`
  * becomes `"review"` and `reported` becomes `false`. A cheap whole-document
  * gate that cannot name which instruction it means is not one worth turning
  * an exit code over, so recall spent in the first pass buys precision here.
@@ -843,93 +850,102 @@ async function attributeFindings(
     subject: Subject;
     finding: Finding;
     directives: Directive[];
+    values: InstructionScores;
     cacheKey?: string;
     digest?: string;
   }
-  const apply = ({ subject, finding, directives }: Asked, values: number[]) => {
-    if (cloud) finding.instructionScores = values;
+
+  const apply = ({ subject, finding, directives, values }: Asked, skipped = false) => {
+    if (cloud || finding.instructionScores !== undefined) finding.instructionScores = values;
+    if (!finding.reported) return;
     const at = cutoffFor(subject.rule, cutoffs);
-    const violates = directives.flatMap(({ file, line, breadcrumb, body }, i) =>
-      values[i]! >= at ? [{ file, line, breadcrumb, body, value: values[i]! }] : []);
-    if (violates.length) finding.violates = violates.sort((a, b) => b.value - a.value);
-    else {
+    const violates = directives.flatMap(({ file, line, breadcrumb, body }, i) => {
+      const value = values[i];
+      return value != null && value >= at ? [{ file, line, breadcrumb, body, value }] : [];
+    });
+    if (violates.length > 0) {
+      finding.violates = violates.sort((a, b) => b.value - a.value);
+    } else if (!values.includes(null)) {
       finding.messageId = "review";
       finding.reported = false;
       delete finding.nextCheck;
+    } else if (cloud || skipped) {
+      finding.category = "advisory";
+      const retry = cloud
+        ? "The Google Cloud instruction check is incomplete. Rerun to complete it or use --force (force: true in JavaScript) to refresh all verdicts."
+        : "The instruction check is incomplete. Restore access and rerun with --force.";
+      finding.nextCheck = finding.nextCheck ? `${finding.nextCheck} ${retry}` : retry;
     }
   };
+
   const jobs: Array<{ batch: Batch; asked: Asked[] }> = [];
   for (const batch of batches) {
     const asked: Asked[] = [];
-    for (const s of batch.subjects) {
-      if (s.rule.subject !== "change" || !s.instructions) continue;
-      const f = byIdentity.get(identify(s));
-      if (!f) continue;
-      asked.push({ subject: s, finding: f, directives: splitDirectives(s.instructions.docs) });
+    for (const subject of batch.subjects) {
+      if (subject.rule.subject !== "change" || !subject.instructions) continue;
+      const finding = byIdentity.get(identify(subject));
+      if (!finding) continue;
+      const directives = splitDirectives(subject.instructions.docs);
+      asked.push({ subject, finding, directives, values: directives.map(() => null) });
     }
     if (asked.length > 0) jobs.push({ batch, asked });
   }
-  if (jobs.length === 0) return;
 
   await mapLimit(jobs, DEFAULT_CONCURRENCY, async ({ batch, asked }) => {
     const questions: Record<string, Question> = {};
     const pending: Asked[] = [];
     for (const item of asked) {
       const { subject, directives } = item;
-      if (!directives.length) {
-        apply(item, []);
-        continue;
-      }
       const checks = directives.map((d, i) => buildDirectiveQuestion(d, `${subject.id}-a${i}`));
-      if (cloud?.cache.path && subject.key) {
+      if (cloud?.cache.path && subject.key && checks.length) {
         item.cacheKey = cloud.scope ? strictVerdictKey(batch, subject, cloud.scope) : subject.key;
         item.digest = attributionDigest(cloud.model, batch, checks);
         const cached = !cloud.force && cloud.cache.getAttribution(item.cacheKey, item.digest, checks.length);
-        if (cached) {
-          apply(item, cached);
-          continue;
-        }
+        if (cached) item.values = [...cached];
+      }
+      if (!item.values.includes(null)) {
+        apply(item);
+        continue;
       }
       pending.push(item);
-      checks.forEach((q, i) => { questions[`${subject.id}-a${i}`] = q; });
+      checks.forEach((q, i) => {
+        if (item.values[i] === null) questions[`${subject.id}-a${i}`] = q;
+      });
     }
     if (!pending.length) return;
-    const markRefused = () => {
-      if (!cloud) return;
-      for (const { finding } of pending) {
-        if (!finding.reported || finding.violates?.length) continue;
-        finding.category = "advisory";
-        finding.instructionScores = null;
-        const retry = "The instruction check is incomplete. Restore Google Cloud access and rerun. Use --force (force: true in JavaScript) to refresh all verdicts.";
-        finding.nextCheck = finding.nextCheck ? `${finding.nextCheck} ${retry}` : retry;
-      }
-    };
     const jev = sessionForJob();
-    if (jev.refused) return markRefused();
-    try {
-      const { response: res, failure } = await jev.askBatch(batch.state, questions);
-      let incomplete = 0;
-      for (const item of pending) {
-        const { subject, directives } = item;
-        const answers = directives.map((_, i) => readAnswer(res.answers, `${subject.id}-a${i}`, "noul"));
-        const missing = answers.filter((a) => a === null).length;
-        if (missing > 0) {
-          if (failure) incomplete++;
-          else report(batch, 1, `${subject.id}: ${missing} missing or unusable answer(s); finding kept`, "attribute");
-          continue;
-        }
-        const values = answers.map(a => a!.value);
-        if (item.cacheKey && item.digest) cloud?.cache.setAttribution(item.cacheKey, item.digest, values);
-        apply(item, values);
-      }
-      if (failure) {
-        markRefused();
-        report(batch, incomplete, failure.cause, "attribute");
-      }
-    } catch (err: unknown) {
-      if (err instanceof JevError && err.kind === "auth") markRefused();
-      report(batch, pending.length, err, "attribute");
+    if (jev.refused) {
+      for (const item of pending) apply(item, true);
+      return;
     }
+    let result: Awaited<ReturnType<typeof jev.askBatch>>;
+    try {
+      result = await jev.askBatch(batch.state, questions);
+    } catch (err: unknown) {
+      for (const item of pending) apply(item);
+      report(batch, pending.length, err, "attribute");
+      return;
+    }
+    let incomplete = 0;
+    for (const item of pending) {
+      const { subject, values, cacheKey, digest } = item;
+      let updated = false;
+      for (let i = 0; i < values.length; i++) {
+        if (values[i] !== null) continue;
+        const answer = readAnswer(result.response.answers, `${subject.id}-a${i}`, "noul");
+        if (!answer) continue;
+        values[i] = answer.value;
+        updated = true;
+      }
+      if (updated && cacheKey && digest) cloud?.cache.setAttribution(cacheKey, digest, values);
+      apply(item);
+      const missing = values.filter(v => v === null).length;
+      if (missing > 0) {
+        incomplete++;
+        if (!result.failure) report(batch, 1, `${subject.id}: ${missing} missing or unusable answer(s)`, "attribute");
+      }
+    }
+    if (result.failure) report(batch, incomplete, result.failure.cause, "attribute");
   });
 }
 
@@ -1027,7 +1043,7 @@ export function buildRecord(
   { arm, cutoffs, unsureBelow }: { arm: StateArm | null; cutoffs: Record<string, number>; unsureBelow: number | null },
 ): Record<string, unknown> {
   return {
-    schema: "jev-lint-run-1",
+    schema: result.all.some(f => f.instructionScores !== undefined) ? INSTRUCTION_RUN_SCHEMA : "jev-lint-run-1",
     policy: result.policy ?? null,
     recorded: new Date().toISOString(),
     model: result.servedModel ?? null,
@@ -1060,7 +1076,10 @@ export function buildRecord(
       kind: f.kind ?? null,
       value: f.value,
       confidence: f.confidence,
-      ...(f.instructionScores !== undefined && { instructionScores: f.instructionScores }),
+      ...(f.instructionScores !== undefined && {
+        instructionScores: f.instructionScores,
+        instructionCount: f.instructionScores?.length ?? null,
+      }),
       arm: f.arm ?? null,
     })),
   };

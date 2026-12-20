@@ -6,7 +6,7 @@ import { gapReport } from "../calibrate.ts";
 import { decide, collect, blocks } from "../gate.ts";
 import { validInstructionScores } from "../questions.ts";
 import { formatPretty, formatJson, formatGithub, formatGaps } from "../report.ts";
-import type { Answer, Finding, Rule, Subject } from "../types.ts";
+import { INSTRUCTION_RUN_SCHEMA, type Answer, type Finding, type Rule, type Subject } from "../types.ts";
 import type { Options, Log } from "./args.ts";
 import { emitFits, mergeRuns } from "./cmd-calibrate.ts";
 import { formatSarif } from "../sarif.ts";
@@ -24,7 +24,8 @@ export function cmdReplay(opts: Options, out: Log, log: Log): number {
     log(`could not read ${path}: ${String(err).slice(0, 160)}`);
     return 2;
   }
-  if (record?.schema !== "jev-lint-run-1") {
+  const withInstructions = record?.schema === INSTRUCTION_RUN_SCHEMA;
+  if (!withInstructions && record?.schema !== "jev-lint-run-1") {
     log(`${path}: unexpected schema ${record?.schema}`);
     return 2;
   }
@@ -78,9 +79,12 @@ export function cmdReplay(opts: Options, out: Log, log: Log): number {
   const all = results.map(({ subject, answer }: { subject: Subject; answer: Answer | null }, i: number) => {
     const finding = decide(subject, answer, options);
     const scores = record.answers[i].instructionScores;
-    if (!finding.reported || subject.rule.subject !== "change" || scores === undefined) return finding;
-    if (!validInstructionScores(scores)) return decide(subject, null, options);
-    if (!scores.some(value => value >= finding.at)) {
+    if (!finding.reported || subject.rule.subject !== "change" || (!withInstructions && scores === undefined)) return finding;
+    if (!validInstructionScores(scores) || (withInstructions && scores.length !== record.answers[i].instructionCount)) {
+      return decide(subject, null, options);
+    }
+    if (!scores.some(value => value !== null && value >= finding.at)) {
+      if (scores.includes(null)) return decide(subject, null, options);
       finding.reported = false;
       finding.messageId = "review";
       delete finding.nextCheck;

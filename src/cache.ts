@@ -43,7 +43,7 @@ import { statSync } from "node:fs";
 import { Ledger } from "./ledger.ts";
 import { ruleTextHash } from "./rules.ts";
 import { validInstructionScores } from "./questions.ts";
-import type { Answer, Batch, CacheEntry, Grouping, Question, Rule, RuleKind, StateArm, Subject } from "./types.ts";
+import type { Answer, Batch, CacheEntry, Grouping, InstructionScores, Question, Rule, RuleKind, StateArm, Subject } from "./types.ts";
 
 export interface StrictCacheScope { namespace: string; repository: string; endpoint: string; model: string; policyDigest?: string }
 
@@ -212,8 +212,6 @@ export class Cache {
       value: answer.value,
       confidence: answer.confidence ?? null,
       kind: answer.kind,
-      // Provenance is for humans reading the file and for `jev-lint gaps`;
-      // nothing keys on it.
       ...provenance,
       at,
     };
@@ -222,13 +220,13 @@ export class Cache {
     this.writes += 1;
   }
 
-  getAttribution(key: string, digest: string, count: number): number[] | null {
+  getAttribution(key: string, digest: string, count: number): InstructionScores | null {
     const proof = this.entries.get(key)?.attribution;
     if (proof?.digest !== digest || !validInstructionScores(proof.values) || proof.values.length !== count) return null;
     return proof.values;
   }
 
-  setAttribution(key: string, digest: string, values: number[]): void {
+  setAttribution(key: string, digest: string, values: InstructionScores): void {
     const entry = this.entries.get(key);
     if (!entry) return;
     const attribution = { digest, values };
@@ -245,7 +243,14 @@ export class Cache {
       const ledger = this.ledger ?? Ledger.load(this.path, CACHE_SCHEMA, readCacheEntry);
       this.ledger = ledger;
       // A key the ledger cannot hold is one lost verdict, not a lost save.
-      for (const [key, entry] of this.pending) { try { ledger.put(key, entry, entry.at); } catch { /* skipped */ } }
+      for (const [key, entry] of this.pending) {
+        const previous = ledger.get(key);
+        if (typeof previous?.at === "string" && entry.at && (entry.attribution || previous.attribution)) {
+          const last = Date.parse(previous.at);
+          if (Date.parse(entry.at) <= last) entry.at = new Date(last + 1).toISOString();
+        }
+        try { ledger.put(key, entry, entry.at); } catch { /* skipped */ }
+      }
       ledger.flush({ model });
       this.pending.clear();
       return true;

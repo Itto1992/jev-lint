@@ -44,6 +44,7 @@ export async function cmdCheck(
     batchSize: opts.batchSize,
     retry: opts.retry,
     explain: opts.explain,
+    recordInstructions: !!opts.record,
     loose: opts.loose,
     model: opts.model,
     languages: opts.languages,
