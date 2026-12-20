@@ -442,6 +442,36 @@ await testAsync("jev: an empty answer page still accounts for completed work bef
   }
 });
 
+await testAsync("jev: a proxy refusal during backoff preserves completed nested pages and their usage", async () => {
+  for (const status of [429, 503]) {
+    let waiting!: () => void;
+    const backoff = new Promise<void>(resolve => { waiting = resolve; });
+    const client = new Jev({ apiKey: randomUUID(), baseUrl: "https://proxy.example.org",
+      budget: { maxMs: 3000 },
+      fetch: async (_, init) => {
+        const ids = Object.keys(JSON.parse(String(init?.body)).questions);
+        if (ids.length > 1) return new Response("max_tokens_exceeded", { status: 400 });
+        const id = ids[0];
+        if (id === "sibling") return new Response(null, { status: 401 });
+        if (id === "d") {
+          setImmediate(waiting);
+          return new Response(null, { status, headers: { "retry-after": "60" } });
+        }
+        return Response.json({ answers: { [id]: { type: "noul", noul: 0.9 } }, usage: { input_tokens: 12, output_tokens: 1 } });
+      },
+    });
+    const session = requestSession(client);
+    const pending = session.askSplitting({}, { a: request.q, b: request.q, c: request.q, d: request.q });
+    await backoff;
+    await assert.rejects(session.askSplitting({}, { sibling: request.q }), /401/);
+    const result = await pending;
+    assert.equal(result.refusal?.status, 401);
+    assert.deepEqual(Object.keys(result.answers!), ["a", "b", "c"]);
+    assert.equal(result.usage?.input_tokens, client.spent.inputTokens);
+    assert.equal(result.usage?.output_tokens, client.spent.outputTokens);
+  }
+});
+
 await testAsync("jev: unrelated split failures still reach the caller", async () => {
   const session = requestSession(new Jev({ apiKey: randomUUID(), retries: 0, fetch: async (_, init) => {
     const names = Object.keys(JSON.parse(String(init?.body)).questions);

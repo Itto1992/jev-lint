@@ -631,6 +631,7 @@ export class Jev implements AskClient {
 
   protected async askParts(state: unknown, questions: Record<string, Question>, size: number, untilRefused?: AbortSignal) {
     const entries = Object.entries(questions);
+    const stopped = untilRefused && sessions.get(untilRefused)?.stopped;
     const merged: SystemOneResponse = { answers: {}, usage: { input_tokens: 0, output_tokens: 0 } };
     let completed = false;
     const collect = (part: SystemOneResponse) => {
@@ -644,13 +645,13 @@ export class Jev implements AskClient {
     for (let i = 0; i < entries.length; i += size) {
       try {
         untilRefused?.throwIfAborted();
-        if (untilRefused) sessions.get(untilRefused)?.stopped.throwIfAborted();
+        stopped?.throwIfAborted();
         collect(await this.askSplitting(state, Object.fromEntries(entries.slice(i, i + size)), untilRefused));
       } catch (error) {
-        if (!(error instanceof JevError) || error.kind !== "auth") throw error;
         if (error instanceof SplitRefusal) collect(error.completed);
-        if (!completed) throw error;
-        throw new SplitRefusal(error instanceof SplitRefusal ? error.refusal : error, merged);
+        const refusal = error instanceof SplitRefusal ? error.refusal : stopped?.reason ?? error;
+        if (!completed || !(refusal instanceof JevError) || refusal.kind !== "auth") throw error;
+        throw new SplitRefusal(refusal, merged);
       }
     }
     return merged;
