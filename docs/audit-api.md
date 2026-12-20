@@ -106,9 +106,12 @@ See [SECURITY.md](../SECURITY.md).
 
 `scan` uses the strict cache path in `run`. It hashes the complete planned state
 and question set, subject ID, question schema, tenant namespace, repository,
-endpoint, model identity and approved policy digest. A batch is reused only when
-every answer is usable. A partial cache hit re-asks the same full batch rather
-than silently changing its context.
+endpoint, model identity and approved policy digest. The scan skips a batch
+request when every answer is usable. A partial hit sends the same full batch.
+If the retry fails or omits an answer, the scan keeps usable cached answers
+for those subjects. Google Cloud change checks also keep the cached verdict
+and its instruction evidence when the retry succeeds. Use `force: true` to
+refresh the whole batch.
 
 Persistent scans require an explicit immutable `modelRevision`; a moving model
 alias cannot identify a provider deployment. Cache files must be stored in a

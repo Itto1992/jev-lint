@@ -45,8 +45,8 @@ import { setTimeout as wait } from "node:timers/promises";
 import { Ledger, compareOrder, isLedgerTime, type Resolved } from "./ledger.ts";
 import { ruleTextHash } from "./rules.ts";
 import { isCloudModel } from "./jev.ts";
-import { validInstructionScores } from "./questions.ts";
-import type { Answer, Batch, CacheEntry, Grouping, InstructionScores, LedgerOrder, Question, Rule, RuleKind, StateArm, Subject } from "./types.ts";
+import { isUsableAnswer, validInstructionScores } from "./questions.ts";
+import type { Answer, Batch, CachedAttribution, CachedVerdict, CacheEntry, Grouping, InstructionScores, LedgerOrder, Question, Rule, RuleKind, StateArm, Subject } from "./types.ts";
 
 export interface StrictCacheScope { namespace: string; repository: string; endpoint: string; model: string; policyDigest?: string }
 
@@ -165,26 +165,54 @@ function orderOf(order: LedgerOrder | null | undefined, fallback: LedgerOrder): 
   return order.file ? order : { at: order.at, file: fallback.file };
 }
 
+function proofs(entry: CachedVerdict): CachedAttribution[] {
+  const others = Array.isArray(entry.otherAttributions) ? entry.otherAttributions : [];
+  return [entry.attribution, ...others].filter((p): p is CachedAttribution =>
+    typeof p?.digest === "string" && validInstructionScores(p.values));
+}
+
+function proofFor(entry: CachedVerdict, digest: string, count: number): CachedAttribution | undefined {
+  return proofs(entry).find(p => p.digest === digest && p.values.length === count);
+}
+
 function withOrder(row: Resolved<CacheEntry>): Resolved<CacheEntry> {
   const { value, at, file } = row;
-  if (!value.attribution && value.instructionGeneration === undefined) return row;
+  if (!value.attribution && !value.otherAttributions && value.instructionGeneration === undefined) return row;
   const source = { at, file };
   const verdictOrder = orderOf(value.verdictOrder, source);
   const entry = { ...value, at: verdictOrder.at, verdictOrder };
-  const proof = value.attribution;
-  if (proof && typeof proof.digest === "string" && validInstructionScores(proof.values)) {
-    const orders = proof.values.map((score, i) => score === null ? null : orderOf(proof.orders?.[i], source));
-    entry.attribution = { ...proof, orders };
-  } else delete entry.attribution;
+  const [first, ...others] = proofs(value).map(proof => ({
+    ...proof, orders: proof.values.map((score, i) => score === null ? null : orderOf(proof.orders?.[i], source)),
+  }));
+  entry.attribution = first;
+  entry.otherAttributions = others.length ? others : undefined;
   return { ...verdictOrder, value: entry };
 }
 
-function confirmedThrough(entry: CacheEntry): number {
+function confirmedThrough(value: number, proof: CachedAttribution | undefined): number {
   let highest = -1;
-  for (const score of entry.attribution?.values ?? []) {
+  for (const score of proof?.values ?? []) {
     if (score !== null) highest = Math.max(highest, score);
   }
-  return Math.min(entry.value, highest);
+  return Math.min(value, highest);
+}
+
+interface InstructionCheck { digest: string; count: number; cutoff: number; maxScore?: number }
+
+function selectVerdict(entry: CacheEntry, { digest, count, cutoff, maxScore }: InstructionCheck): CachedVerdict {
+  const candidates = [entry, ...entry.otherColdVerdicts!].filter(v => isUsableAnswer(v, entry.kind, maxScore));
+  const ranked = candidates.map(verdict => {
+    const proof = proofFor(verdict, digest, count);
+    const support = confirmedThrough(verdict.value, proof);
+    const pending = verdict.value >= cutoff && count > 0 && (!proof || proof.values.includes(null));
+    return { verdict, support, pending };
+  });
+  const confirmed = ranked.some(r => r.support >= cutoff);
+  const unfinished = ranked.filter(r => r.pending);
+  if (!confirmed && unfinished.length) {
+    return unfinished.sort((a, b) => b.verdict.value - a.verdict.value)[0].verdict;
+  }
+  return ranked.sort((a, b) => b.support - a.support || b.verdict.value - a.verdict.value)[0]?.verdict ?? entry;
 }
 
 readCacheEntry.merge = (latest: Resolved<CacheEntry>, earlier?: Resolved<CacheEntry>): Resolved<CacheEntry> => {
@@ -200,6 +228,10 @@ readCacheEntry.merge = (latest: Resolved<CacheEntry>, earlier?: Resolved<CacheEn
   return mergeAnswers(a, b);
 };
 
+function verdictFields({ value, confidence, kind, verdictOrder, attribution, otherAttributions }: CachedVerdict): CachedVerdict {
+  return { value, confidence, kind, verdictOrder, attribution, otherAttributions };
+}
+
 function mergeColdVerdicts(a: Resolved<CacheEntry>, b: Resolved<CacheEntry>): Resolved<CacheEntry> {
   const byScore = new Map<number, Resolved<CacheEntry>>();
   for (const row of [a, b]) {
@@ -207,25 +239,32 @@ function mergeColdVerdicts(a: Resolved<CacheEntry>, b: Resolved<CacheEntry>): Re
     const alternatives = Array.isArray(otherColdVerdicts) ? otherColdVerdicts : [];
     for (const candidate of [primary, ...alternatives]) {
       if (!readCacheEntry(candidate) || candidate.kind !== primary.kind) continue;
-      const { value, confidence, kind, verdictOrder, attribution } = candidate;
-      const next = withOrder({ ...row, value: { ...primary, value, confidence, kind, verdictOrder, attribution } });
-      const prior = byScore.get(value);
-      byScore.set(value, prior ? mergeAnswers(next, prior) : next);
+      const next = withOrder({ ...row, value: { ...primary, ...verdictFields(candidate) } });
+      const prior = byScore.get(candidate.value);
+      byScore.set(candidate.value, prior ? mergeAnswers(next, prior) : next);
     }
   }
   const [winner, ...rest] = [...byScore.values()].sort((x, y) =>
-    confirmedThrough(y.value) - confirmedThrough(x.value) || y.value.value - x.value.value);
-  if (rest.length) winner.value.otherColdVerdicts = rest.map(({ value: { value, confidence, kind, verdictOrder, attribution } }) =>
-    ({ value, confidence, kind, verdictOrder, attribution }));
+    confirmedThrough(y.value.value, y.value.attribution) - confirmedThrough(x.value.value, x.value.attribution) || y.value.value - x.value.value);
+  if (rest.length) winner.value.otherColdVerdicts = rest.map(row => verdictFields(row.value));
   return winner;
 }
 
 function mergeAnswers(a: Resolved<CacheEntry>, b: Resolved<CacheEntry>): Resolved<CacheEntry> {
-  const [winner, other] = compareOrder(a, b) >= 0 ? [a, b] : [b, a];
-  const base = winner.value.attribution, previous = other.value.attribution;
-  if (!previous) return winner;
-  if (!base) return { ...winner, value: { ...winner.value, attribution: previous } };
-  if (base.digest !== previous.digest || base.values.length !== previous.values.length) return winner;
+  const winner = compareOrder(a, b) >= 0 ? a : b;
+  if (!a.value.attribution && !b.value.attribution) return winner;
+  const grouped = new Map<string, CachedAttribution>();
+  for (const proof of [...proofs(a.value), ...proofs(b.value)]) {
+    const key = JSON.stringify([proof.digest, proof.values.length]);
+    const prior = grouped.get(key);
+    grouped.set(key, prior ? mergeScores(prior, proof) : proof);
+  }
+  const [attribution, ...others] = [...grouped.values()].sort((x, y) =>
+    x.digest < y.digest ? -1 : x.digest > y.digest ? 1 : x.values.length - y.values.length);
+  return { ...winner, value: { ...winner.value, attribution, otherAttributions: others.length ? others : undefined } };
+}
+
+function mergeScores(base: CachedAttribution, previous: CachedAttribution): CachedAttribution {
   const values = [...base.values], orders = [...base.orders!];
   for (const [i, order] of previous.orders!.entries()) {
     if (order && (!orders[i] || compareOrder(order, orders[i]!) > 0)) {
@@ -233,7 +272,7 @@ function mergeAnswers(a: Resolved<CacheEntry>, b: Resolved<CacheEntry>): Resolve
       orders[i] = order;
     }
   }
-  return { ...winner, value: { ...winner.value, attribution: { digest: base.digest, values, orders } } };
+  return { digest: base.digest, values, orders };
 }
 
 /**
@@ -326,7 +365,7 @@ export class Cache {
     }
   }
 
-  get(key: string, kind: RuleKind): Answer | null {
+  get(key: string, kind: RuleKind, check?: () => InstructionCheck): Answer | null {
     const e = this.entries.get(key);
     if (!e) {
       this.misses += 1;
@@ -340,7 +379,9 @@ export class Cache {
       return null;
     }
     this.hits += 1;
-    return { value: e.value, confidence: e.confidence ?? null, kind: e.kind };
+    const selected = check && Array.isArray(e.otherColdVerdicts) && e.otherColdVerdicts.length
+      ? selectVerdict(e, check()) : e;
+    return { value: selected.value, confidence: selected.confidence ?? null, kind: selected.kind };
   }
 
   set(key: string, answer: Answer | null, provenance: Partial<CacheEntry> = {}): void {
@@ -355,8 +396,9 @@ export class Cache {
     };
     delete entry.verdictOrder;
     delete entry.otherColdVerdicts;
+    delete entry.otherAttributions;
     const previous = this.entries.get(key);
-    if (!entry.instructionRefresh && (previous?.attribution || previous?.instructionGeneration !== undefined)) {
+    if (entry.instructionGeneration === undefined && (previous?.attribution || previous?.instructionGeneration !== undefined)) {
       entry.instructionGeneration = generation(previous) + 1;
     }
     this.stage(key, entry);
@@ -368,26 +410,34 @@ export class Cache {
     this.writes += 1;
   }
 
-  getAttribution(key: string, digest: string, count: number): InstructionScores | null {
-    const proof = this.entries.get(key)?.attribution;
-    if (proof?.digest !== digest || !validInstructionScores(proof.values) || proof.values.length !== count) return null;
-    return proof.values;
+  private verdict(key: string, score?: number): CacheEntry | undefined {
+    const entry = this.entries.get(key);
+    if (!entry || score === undefined || entry.value === score) return entry;
+    if (!Array.isArray(entry.otherColdVerdicts)) return;
+    const selected = entry.otherColdVerdicts.find(v => v?.kind === entry.kind && v.value === score);
+    if (selected) return { ...entry, ...verdictFields(selected), at: selected.verdictOrder?.at };
   }
 
-  setAttribution(key: string, digest: string, values: InstructionScores): void {
-    const entry = this.entries.get(key);
+  getAttribution(key: string, digest: string, count: number, score?: number): InstructionScores | null {
+    const entry = this.verdict(key, score);
+    return entry ? proofFor(entry, digest, count)?.values ?? null : null;
+  }
+
+  setAttribution(key: string, digest: string, values: InstructionScores, score?: number): void {
+    const entry = this.verdict(key, score);
     if (!entry) return;
-    const previous = entry.attribution?.digest === digest ? entry.attribution : undefined;
+    const previous = proofFor(entry, digest, values.length);
     const checked = { at: new Date().toISOString(), file: "" };
     const orders = values.map((score, i) => {
       if (score === null) return null;
       return previous?.values[i] === score ? previous.orders?.[i] ?? checked : checked;
     });
-    const attribution = { digest, values, orders };
-    if (this.pending.get(key) === entry) entry.attribution = attribution;
+    const others = proofs(entry).filter(proof => proof !== previous);
+    const updated = { attribution: { digest, values, orders }, otherAttributions: others.length ? others : undefined };
+    if (this.pending.get(key) === entry) Object.assign(entry, updated);
     else {
-      const verdictOrder = this.ledger?.storedOrder(key) ?? entry.verdictOrder;
-      this.stage(key, { ...entry, attribution, verdictOrder, at: verdictOrder?.at ?? entry.at });
+      const verdictOrder = entry.verdictOrder ?? this.ledger?.storedOrder(key);
+      this.stage(key, { ...entry, ...updated, otherColdVerdicts: undefined, verdictOrder, at: verdictOrder?.at ?? entry.at });
     }
   }
 
@@ -410,7 +460,7 @@ export class Cache {
       }
       ledger.flush({ model });
       for (const [key, entry] of this.pending) {
-        if (entry.attribution) this.entries.set(key, ledger.get(key) ?? entry);
+        if (entry.attribution || entry.instructionGeneration !== undefined) this.entries.set(key, ledger.get(key) ?? entry);
       }
       this.pending.clear();
       return true;

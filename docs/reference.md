@@ -1431,10 +1431,13 @@ reports an error; only a complete set of usable negative answers can retract it.
 
 For Google Cloud, the cache retains each answered instruction, even when
 a later request fails. Concurrent checks of the same change with the same
-whole-change score combine their instruction answers. If two initial
-checks return different whole-change scores, each stays paired with its
-own evidence. The cache keeps the pair that confirms a finding at the
-highest cutoff, using the higher whole-change score to break ties.
+whole-change score combine answers for matching instruction questions.
+If two initial checks return different whole-change scores, each stays
+paired with its own evidence. A rerun prefers the pair that confirms a
+finding at the highest cutoff, breaking ties by whole-change score.
+If no pair confirms a finding at the current cutoff, the run resumes
+the highest whole-change score at or above that cutoff with unanswered
+instructions. Only the missing instructions are requested.
 
 A forced refresh starts a new set of answers. With caching enabled, each
 forced change check reserves a number by atomically renaming an empty directory
