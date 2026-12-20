@@ -787,12 +787,19 @@ export interface GateResult {
 
 export interface LedgerOrder { at: string; file: string }
 
-interface CachedVerdict {
+export interface CachedAttribution {
+  digest: string;
+  values: InstructionScores;
+  orders?: (LedgerOrder | null)[];
+}
+
+export interface CachedVerdict {
   value: number;
   confidence: number | null;
   kind: RuleKind;
   verdictOrder?: LedgerOrder;
-  attribution?: { digest: string; values: InstructionScores; orders?: (LedgerOrder | null)[] };
+  attribution?: CachedAttribution;
+  otherAttributions?: CachedAttribution[];
 }
 
 export interface CacheEntry extends CachedVerdict {

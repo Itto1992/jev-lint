@@ -10,9 +10,9 @@ import type { Answer, StateArm } from "../src/types.ts";
 import { scoreRule, subjectOf, answer, fakeClient } from "./builders.ts";
 import { test, testAsync } from "./harness.ts";
 
-function writeVersion(dir: string, file: string, at: string, value: number, generation: number, scores: (number | null)[]): void {
+function writeVersion(dir: string, file: string, at: string, value: number, generation: number, scores: (number | null)[], digest = "context"): void {
   const entry = { value, kind: "noul", confidence: null, at, instructionGeneration: generation,
-    attribution: { digest: "context", values: scores } };
+    attribution: { digest, values: scores } };
   const header = { schema: LEDGER_SCHEMA, namespace: CACHE_SCHEMA };
   writeFileSync(join(dir, `${file}.jsonl`), [header, { key: "item", at, value: entry }].map(v => JSON.stringify(v)).join("\n") + "\n");
 }
@@ -160,6 +160,53 @@ test("cache: loading a later snapshot cannot promote an earlier Cloud refresh", 
     const cache = Cache.load(dir);
     assert.equal(cache.get("item", "noul")?.value, 0.9);
     assert.deepEqual(cache.getAttribution("item", "context", 1), [0.9]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("cache: instruction evidence survives interleaved question sets and compactions", () => {
+  for (const [a, b, c] of ["abc", "acb", "bac", "bca", "cab", "cba"]) {
+    const dir = mkdtempSync(join(tmpdir(), "jev-questions-"));
+    try {
+      const load = () => Ledger.load(dir, CACHE_SCHEMA, readCacheEntry);
+      writeVersion(dir, a!, "2026-10-01T00:00:01Z", 0.5, 0, [0.5], "first");
+      writeVersion(dir, b!, "2026-10-01T00:00:02Z", 0.5, 0, [0.1], "second");
+      const partial = load();
+      writeVersion(dir, c!, "2026-10-01T00:00:03Z", 0.5, 0, [null], "first");
+      const check = () => {
+        const cache = Cache.load(dir);
+        assert.deepEqual(cache.getAttribution("item", "first", 1), [0.5]);
+        assert.deepEqual(cache.getAttribution("item", "second", 1), [0.1]);
+        assert.equal(cache.getAttribution("item", "third", 1), null);
+      };
+      check();
+      partial.compact();
+      check();
+      load().compact();
+      check();
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  }
+});
+
+test("cache: resuming a question set preserves the other answers for that verdict", () => {
+  const dir = mkdtempSync(join(tmpdir(), "jev-resume-questions-"));
+  try {
+    const load = () => Ledger.load(dir, CACHE_SCHEMA, readCacheEntry);
+    writeVersion(dir, "a", "2020-01-01T00:00:01Z", 0.9, 0, [0.8, null], "second");
+    writeVersion(dir, "b", "2020-01-01T00:00:02Z", 0.9, 0, [0.1, 0.1], "first");
+    writeVersion(dir, "c", "2020-01-01T00:00:03Z", 0.9, 0, [0.6], "second");
+    load().compact();
+    const cache = Cache.load(dir);
+    const partial = cache.getAttribution("item", "second", 2)!;
+    cache.setAttribution("item", "second", [partial[0]!, 0.7]);
+    cache.setAttribution("item", "third", [0.3]);
+    assert.ok(cache.save());
+    writeVersion(dir, "d", "2020-01-01T00:00:04Z", 0.9, 0, [0.3, null], "second");
+    load().compact();
+    const updated = Cache.load(dir);
+    assert.deepEqual(updated.getAttribution("item", "first", 2), [0.1, 0.1]);
+    assert.deepEqual(updated.getAttribution("item", "second", 1), [0.6]);
+    assert.deepEqual(updated.getAttribution("item", "second", 2), [0.3, 0.7]);
+    assert.deepEqual(updated.getAttribution("item", "third", 1), [0.3]);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
