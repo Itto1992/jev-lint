@@ -57,6 +57,10 @@ export function gitHookMode(opts: Options): HookMode {
   return process.env.GIT_PREFIX === undefined ? null : "ambiguous";
 }
 
+export function installedCloudReview(opts: Options): boolean {
+  return opts.cloudHook && opts.staged && process.env.JEV_LINT_CLOUD_HOOK === "1";
+}
+
 function skipHookForModel(mode: HookMode, opts: Options): boolean {
   if (mode === null) return false;
   return isCloudModel(opts.model) ? mode !== "cloud" : opts.cloudHook;

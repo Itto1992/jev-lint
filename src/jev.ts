@@ -251,7 +251,13 @@ class SplitRefusal extends JevError {
   }
 }
 
-const sessions = new WeakMap<AbortSignal, { refusal: AbortController; pending: Set<Promise<void>> }>();
+interface RequestSession {
+  pending: Set<Promise<void>>;
+  stopped?: JevError;
+  stop(error: JevError, cancelQueued?: boolean): void;
+}
+
+const sessions = new WeakMap<AbortSignal, RequestSession>();
 
 function holdDispatch(pending: Set<Promise<void>>) {
   let resume!: () => void;
@@ -265,23 +271,36 @@ function holdDispatch(pending: Set<Promise<void>>) {
 
 export function requestSession(client: AskClient) {
   const refusal = new AbortController();
-  sessions.set(refusal.signal, { refusal, pending: new Set() });
+  const session: RequestSession = {
+    pending: new Set(),
+    stop(error, cancelQueued = true) {
+      if (session.stopped) return;
+      session.stopped = error;
+      if (cancelQueued) refusal.abort(error);
+    },
+  };
+  sessions.set(refusal.signal, session);
   return {
-    get refused() { return refusal.signal.aborted; },
+    get refused() { return !!session.stopped; },
     async askSplitting(state: unknown, questions: Record<string, Question>): Promise<SystemOneResponse & { refusal?: JevError }> {
-      refusal.signal.throwIfAborted();
+      if (session.stopped) throw session.stopped;
       try {
         return await client.askSplitting(state, questions, refusal.signal);
       } catch (error) {
         if (error instanceof SplitRefusal) {
-          refusal.abort(error.refusal);
+          session.stop(error.refusal);
           return { ...error.completed, refusal: error.refusal };
         }
-        if (error instanceof JevError && error.kind === "auth") refusal.abort(error);
+        if (error instanceof JevError && error.kind === "auth") session.stop(error);
         throw error;
       }
     },
   };
+}
+
+interface PreparedRequest {
+  transport: typeof fetch;
+  isCurrent?: () => boolean;
 }
 
 interface DispatchSlot {
@@ -389,8 +408,12 @@ export class Jev implements AskClient {
     return this.forbiddenKind(response, body, challenged);
   }
 
+  protected get customJevProxy(): boolean {
+    return this.endpointIdentity === this.baseUrl && this.baseUrl !== DEFAULT_BASE_URL;
+  }
+
   protected forbiddenKind(_response: Response, _body: string | null, _challenged: boolean): JevErrorKind {
-    return this.endpointIdentity === this.baseUrl && this.baseUrl !== DEFAULT_BASE_URL ? "other" : "auth";
+    return this.customJevProxy ? "other" : "auth";
   }
 
   get spent(): Spend {
@@ -415,7 +438,7 @@ export class Jev implements AskClient {
   protected measuredUsd(tokens: number, _usage: unknown): number { return this.estimateUsd(tokens); }
   protected waitForRequest(ms: number, signal?: AbortSignal): Promise<void> { return this.control.wait(ms, signal); }
   protected reserveSlot?(signal: AbortSignal): Promise<DispatchSlot | undefined>;
-  protected async beforeRequest(_signal: AbortSignal): Promise<typeof fetch | void> {}
+  protected async beforeRequest(_signal: AbortSignal): Promise<PreparedRequest | void> {}
   protected httpErrorDetail(_status: number, body: string, _kind?: JevErrorKind): string { return body.slice(0, 240); }
   get endpointIdentity(): string { return this.baseUrl; }
 
@@ -446,7 +469,7 @@ export class Jev implements AskClient {
     let attempt = 0;
     let limited = 0;
     const retry = async (error: JevError, retryAfter: string | null = null) => {
-      if (session?.refusal.signal.aborted) throw error;
+      if (session?.stopped) throw error;
       signal.throwIfAborted();
       if (error.kind !== "transient" || attempt >= this.retries) throw error;
       this.retried += 1;
@@ -454,9 +477,9 @@ export class Jev implements AskClient {
     };
     for (;;) {
       signal.throwIfAborted();
-      let transport: typeof fetch;
+      let prepared: PreparedRequest | void;
       try {
-        transport = await abortable(this.beforeRequest(signal), signal) ?? this.transport;
+        prepared = await abortable(this.beforeRequest(signal), signal);
       } catch (cause) {
         signal.throwIfAborted();
         if (cause instanceof JevError) await retry(cause);
@@ -468,6 +491,7 @@ export class Jev implements AskClient {
       await this.pacer.take(estimated, signal);
       let slot: DispatchSlot | undefined;
       let release: (() => void) | undefined;
+      let committed = false;
       try {
         if (this.reserveSlot) slot = await this.reserveSlot(signal);
         const reservation = await this.control.reserve(estimated, this.estimateUsd(estimated), signal);
@@ -481,13 +505,17 @@ export class Jev implements AskClient {
           }
           await reservation.revalidate();
         }
+        if (prepared?.isCurrent?.() === false) continue;
         reservation.commit();
-      } catch (error) {
-        release?.();
-        slot?.release();
-        this.pacer.settle(estimated, 0);
-        throw error;
+        committed = true;
+      } finally {
+        if (!committed) {
+          release?.();
+          slot?.release();
+          this.pacer.settle(estimated, 0);
+        }
       }
+      const transport = prepared?.transport ?? this.transport;
       const started = Date.now();
       const ac = new AbortController();
       const timer = setTimeout(() => ac.abort(), this.timeoutMs);
@@ -514,7 +542,7 @@ export class Jev implements AskClient {
         clearTimeout(timer);
         const detail = this.httpErrorDetail(res.status, "", "auth") || (res.status === 401 ? "check credentials" : "check account credits");
         const refusal = new JevError(`HTTP ${res.status}: ${detail}`, { status: res.status, kind: "auth" });
-        session.refusal.abort(refusal);
+        session.stop(refusal, !this.customJevProxy);
         void res.body?.cancel().catch(() => {});
         throw refusal;
       }
@@ -562,11 +590,11 @@ export class Jev implements AskClient {
       const failure = readError ?? new JevError(`HTTP ${res.status}${proxied}: ${this.httpErrorDetail(res.status, text, kind)}`, {
         status: res.status, kind,
       });
-      if (resume && kind === "auth") session?.refusal.abort(failure);
+      if (resume && kind === "auth") session?.stop(failure);
       if (res.status === 429) {
         this.pacer.throttled();
         this.rateLimited += 1;
-        if (limited === this.rateLimitRetries || session?.refusal.signal.aborted) throw failure;
+        if (limited === this.rateLimitRetries || session?.stopped) throw failure;
         limited += 1;
         await this.control.wait(rateLimitWait(limited, this.rateLimitWaitMs, res.headers.get("retry-after")), signal);
         continue;
@@ -607,6 +635,8 @@ export class Jev implements AskClient {
     for (let i = 0; i < entries.length; i += size) {
       try {
         untilRefused?.throwIfAborted();
+        const stopped = untilRefused && sessions.get(untilRefused)?.stopped;
+        if (stopped) throw stopped;
         collect(await this.askSplitting(state, Object.fromEntries(entries.slice(i, i + size)), untilRefused));
       } catch (error) {
         if (!(error instanceof JevError) || error.kind !== "auth") throw error;

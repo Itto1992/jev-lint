@@ -14,7 +14,8 @@ import type { Log, Options } from "./args.ts";
 import { printDryRun } from "./dry-run.ts";
 import type { Targets } from "./targets.ts";
 import { formatSarif } from "../sarif.ts";
-import { configuredClient } from "./context.ts";
+import { CLOUD_HOOK_REFUSED } from "../config.ts";
+import { configuredClient, installedCloudReview } from "./context.ts";
 
 export async function cmdCheck(
   rules: Rule[],
@@ -83,5 +84,6 @@ export async function cmdCheck(
 
   // A nonblocking finding does not make an incomplete run successful.
   if (blocks(result.findings, opts.failOn)) return 1;
+  if (result.credentialRefused && !commitsRange && installedCloudReview(opts)) return CLOUD_HOOK_REFUSED;
   return result.errors?.length || result.stats.missing > 0 ? 3 : 0;
 }

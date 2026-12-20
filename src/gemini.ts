@@ -73,14 +73,17 @@ export class Gemini extends Jev {
       });
     };
     super({ ...options, model: identity, apiKey: key, baseUrl: endpoint, fetch: send() });
-    if (authorize) this.beforeRequest = async signal =>
-      send(await authorize(AbortSignal.any([signal, AbortSignal.timeout(this.timeoutMs)])));
+    if (authorize) this.beforeRequest = async signal => {
+      const auth = await authorize(AbortSignal.any([signal, AbortSignal.timeout(this.timeoutMs)]));
+      return { transport: send(auth), isCurrent: auth.isCurrent };
+    };
     this.nativeModel = model;
     this.endpoint = endpoint;
     this.cloudProject = project;
   }
   override get endpointIdentity(): string { return this.endpoint; }
   override get usd(): number { return this.estimateUsd(this.inputTokens); }
+  protected override get customJevProxy(): boolean { return false; }
   protected override forbiddenKind(response: Response, body: string | null, challenged: boolean): JevErrorKind {
     if (this.currentCredential.get(response)?.() === false) return "other";
     if (challenged || !this.cloudProject) return "auth";

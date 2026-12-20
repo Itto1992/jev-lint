@@ -408,10 +408,15 @@ For local use, sign in with the Google Cloud CLI to set up Application
 Default Credentials (ADC). Grant the user `serviceusage.services.use` on
 the project, which also supplies the quota for these requests.
 
+Setting `JEV_LINT_GOOGLE_CLOUD_PROJECT` lets a checkout select ADC for
+live CLI requests through its `model` setting. That setting takes
+precedence over `JEV_LINT_MODEL`. Review the configuration before sharing
+source inputs, or scope the project to one command and pass `--model`.
+
 ```sh
 gcloud auth application-default login
-export JEV_LINT_GOOGLE_CLOUD_PROJECT='your-project-id'
-./node_modules/.bin/jev-lint run typescript/fn-name-promises src --model google-cloud:gemini-decision-2
+JEV_LINT_GOOGLE_CLOUD_PROJECT='your-project-id' \
+  ./node_modules/.bin/jev-lint run typescript/fn-name-promises src --model google-cloud:gemini-decision-2
 ```
 
 `jev-lint` asks `gcloud` for an access token on the first live request.

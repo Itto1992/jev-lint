@@ -646,6 +646,7 @@ export async function run({
     batches,
     cache,
     errors,
+    ...(requests.refused && isCloudModel(jev.model) && { credentialRefused: true }),
     stderr,
     skippedByDiff,
     excluded,

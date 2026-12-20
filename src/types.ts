@@ -838,6 +838,7 @@ export interface RunResult extends GateResult {
   batches: Batch[];
   cache?: unknown;
   errors?: RunError[];
+  credentialRefused?: boolean;
   stderr?: string;
   skippedByDiff?: number;
   /** Subjects under an `exclude` path, never judged. */

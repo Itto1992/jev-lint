@@ -232,7 +232,7 @@ await testAsync("jev: a broken response keeps the refusal status and cause with 
 await testAsync("jev: a proxy's unreadable 403 leaves later requests available regardless of content type", async () => {
   for (const [status, type, refused] of [
     [403, undefined, false], [403, "text/plain", false], [403, "Text/HTML; charset=UTF-8", false],
-    [403, "Application/JSON; charset=utf-8", false], [401, "text/html", true],
+    [403, "Application/JSON; charset=utf-8", false], [401, "text/html", true], [402, "text/plain", true],
   ] as const) {
     let sent = 0;
     const session = requestSession(new Jev({ apiKey: randomUUID(), baseUrl: "https://proxy.example.org", fetch: async () => {
@@ -243,7 +243,10 @@ await testAsync("jev: a proxy's unreadable 403 leaves later requests available r
     } }));
     await assert.rejects(session.askSplitting({}, request), (e: unknown) => e instanceof JevError && e.status === status);
     assert.equal(session.refused, refused);
-    if (!refused) assert.ok((await session.askSplitting({}, request)).answers?.q);
+    if (refused) {
+      await assert.rejects(session.askSplitting({}, request), (e: unknown) => e instanceof JevError && e.status === status);
+      assert.equal(sent, 1);
+    } else assert.ok((await session.askSplitting({}, request)).answers?.q);
   }
 });
 

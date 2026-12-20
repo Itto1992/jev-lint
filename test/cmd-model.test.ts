@@ -87,6 +87,7 @@ function hookProject() {
     import { main } from "${new URL("../src/cli/main.ts", import.meta.url).href}";
     globalThis.fetch = async url => {
       appendFileSync("sent", new URL(url).hostname + "\\n");
+      if (process.env.JEV_TEST_DENIED === "1") return Response.json({ error: { status: "PERMISSION_DENIED" } }, { status: 403 });
       return new Response(null, { status: 403 });
     };
     process.exitCode = await main(process.argv.slice(2));
@@ -97,17 +98,18 @@ function hookProject() {
 await testAsync("cmd-model: installed Cloud hooks run the local CLI only for the selected Cloud model", async () => {
   await project(async () => {
     stubAdc();
-    hookProject();
+    const git = hookProject();
+    git("add", "AGENTS.md");
     writeFileSync("npx", "#!/bin/sh\necho called >> npx-calls\nexit 23\n", { mode: 0o755 });
     for (const hook of ["pre-commit", "pre-push"]) {
       const install = () => cli(["init", `--${hook}`, "--cloud-hook", "--json"]);
       assert.equal((await install()).code, 2);
-      const run = (model: string, project = "lint-project", expected = 0) => {
+      const run = (model: string, project = "lint-project", expected = 0, denied = false) => {
         writeFileSync("sent", "");
         writeFileSync(".jev-lint.yaml", `model: ${model}\napiKeyEnv: JEV_TEST_GOOGLE_KEY\nrules: { typescript/fn-name-promises: on, git/commit-message-describes-diff: on, git/diff-follows-instructions: on }\n`);
         const result = spawnSync("sh", [`.git/hooks/${hook}`], { encoding: "utf8", env: { ...process.env,
           TYPESAFE_API_KEY: "", TYPESAFEAI_API_KEY: "", OPENROUTER_API_KEY: "", GEMINI_API_KEY: "",
-          JEV_LINT_GOOGLE_CLOUD_PROJECT: project, JEV_LINT_MODEL: cloudModel, JEV_LINT_API_KEY_HOOK: "1" } });
+          JEV_TEST_DENIED: denied ? "1" : "", JEV_LINT_GOOGLE_CLOUD_PROJECT: project, JEV_LINT_MODEL: cloudModel, JEV_LINT_API_KEY_HOOK: "1" } });
         assert.equal(result.status, expected, result.stderr);
         return readFileSync("sent", "utf8");
       };
@@ -122,7 +124,11 @@ await testAsync("cmd-model: installed Cloud hooks run the local CLI only for the
       assert.equal(run("google:gemini-decision-2", ""), "");
       writeFileSync(executable, body, { mode: 0o755 });
       assert.equal(run("google:gemini-decision-2"), "");
-      assert.match(run(cloudModel), /^(aiplatform\.googleapis\.com\n)+$/);
+      const endpoint = "aiplatform.googleapis.com\n";
+      if (hook === "pre-commit") {
+        assert.equal(run(cloudModel), endpoint.repeat(2));
+        assert.equal(run(cloudModel, "lint-project", 0, true), endpoint);
+      } else assert.match(run(cloudModel), /^(aiplatform\.googleapis\.com\n)+$/);
       rmSync(executable);
     }
     assert.equal(existsSync("npx-calls"), false);
@@ -578,6 +584,43 @@ await testAsync("cmd-model: Google Cloud renews rejected ADC once and shares the
     assert.equal(result.code, 0);
     assert.equal(result.value.stats.missing, 0);
     assert.equal(readFileSync("calls", "utf8").trim().split("\n").length, 2);
+  });
+});
+
+await testAsync("cmd-model: a queued request rechecks permission and sends only with the renewed ADC", async () => {
+  await project(async () => {
+    const expired = stubAdc(), fresh = randomUUID();
+    let waiting!: () => void, release!: () => void;
+    const queued = new Promise<void>(resolve => { waiting = resolve; });
+    const permit = new Promise<void>(resolve => { release = resolve; });
+    let stale = 0, renewed = 0, approved = false;
+    const client = new Gemini({ cloudProject: "lint-project", model: "gemini-decision-2", budget: { maxRequests: 3 },
+      beforeSend: async ({ request }) => {
+        if (request === 1) { waiting(); await permit; }
+        else if (renewed) approved = true;
+      },
+      fetch: async (_, init) => {
+        const header = new Headers(init?.headers).get("authorization");
+        if (header === `Bearer ${expired}`) {
+          if (++stale > 1) return Response.json({ error: { status: "PERMISSION_DENIED" } }, { status: 403 });
+          process.env.JEV_TEST_GOOGLE_KEY = fresh;
+          return new Response(null, { status: 401 });
+        }
+        if (header !== `Bearer ${fresh}`) throw new Error("unexpected authorization");
+        if (renewed && !approved) throw new Error("missing approval for the renewed credential");
+        renewed++;
+        return cleanBatch();
+      },
+    });
+    const session = requestSession(client);
+    const ask = () => session.askSplitting({}, { n: { type: "noul", instructions: {}, criteria: { true: "yes", false: "no" } } });
+    const pending = ask();
+    await queued;
+    assert.ok((await ask()).answers?.n);
+    release();
+    assert.ok((await pending).answers?.n);
+    assert.equal(stale, 1);
+    assert.equal(renewed, 2);
   });
 });
 

@@ -530,15 +530,16 @@ await testAsync("run: a proxy blocking one batch preserves a queued threshold fi
     const paths = ["a.ts", "b.ts"];
     for (const path of paths) writeFileSync(join(cwd, path), "export function f() { return 1; }\n");
     const rule = noulRule({ language: "TypeScript", rule: { kind: "function_declaration" }, threshold: 0.7 });
-    for (const [body, challenge] of [
-      ["Request blocked", ""], ['{"error":"blocked"}', ""],
-      ["Denied", 'Bearer error="insufficient_scope"'], ["Denied", 'Bearer error="invalid_token"'],
-    ]) {
+    for (const [status, body, challenge] of [
+      [401, "Denied", ""], [402, "Denied", ""],
+      [403, "Request blocked", ""], [403, '{"error":"blocked"}', ""],
+      [403, "Denied", 'Bearer error="insufficient_scope"'], [403, "Denied", 'Bearer error="invalid_token"'],
+    ] as const) {
       let sent = 0;
       const client = new Jev({ apiKey: randomUUID(), baseUrl: "https://proxy.example.org",
         beforeSend: async ({ request }) => { if (request === 2) await new Promise<void>(resolve => setImmediate(resolve)); },
         fetch: async (_, init) => {
-          if (++sent === 1) return new Response(body, { status: 403,
+          if (++sent === 1) return new Response(body, { status,
             headers: challenge ? { "www-authenticate": challenge } : {} });
           const questions = JSON.parse(String(init?.body)).questions;
           return Response.json({ answers: Object.fromEntries(Object.keys(questions).map(id => [id, { type: "noul", noul: 0.9 }])) });
@@ -548,7 +549,7 @@ await testAsync("run: a proxy blocking one batch preserves a queued threshold fi
       assert.equal(sent, 2, challenge);
       assert.equal(result.stats.missing, 1);
       assert.equal(result.stats.reported, 1);
-      assert.match(result.errors![0].error, /403/);
+      assert.match(result.errors![0].error, new RegExp(String(status)));
       assert.doesNotMatch(result.errors![0].error, /HTML/);
     }
   } finally { rmSync(cwd, { recursive: true, force: true }); }

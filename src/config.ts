@@ -695,6 +695,8 @@ if (add(launcher).subarray(0, 2).toString() === "#!") {
 process.stdout.write(digest.digest("hex"));
 `;
 
+export const CLOUD_HOOK_REFUSED = 4;
+
 function hookCommands(review: string, cloud: boolean) {
   const cli = cloud ? "./node_modules/.bin/jev-lint" : "npx -y jev-lint";
   const setup = cloud ? `if [ "$JEV_LINT_CLOUD_HOOK" != 1 ]; then
@@ -758,7 +760,7 @@ export function initialHook(cloud = false): string {
 ${setup}
 ${run("review --staged")}
 status=$?
-# 3 is "the requests failed", which is not a verdict about this commit --
+${cloud ? `if [ "$status" -eq ${CLOUD_HOOK_REFUSED} ]; then exit 0; fi\n` : ""}# 3 is "the requests failed", which is not a verdict about this commit --
 # fall through to the next check exactly as a clean 0 does. Blocking on it
 # means being unable to commit while offline, which is how a hook gets
 # deleted; only a real 1 or 2 stops the commit here.

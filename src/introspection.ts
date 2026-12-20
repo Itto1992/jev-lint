@@ -3,7 +3,7 @@ import { resolve, basename } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { stringify } from "yaml";
 import type { AskClient, JevOptions } from "./jev.ts";
-import { createLibraryClient } from "./model.ts";
+import { createLibraryClient, scanSession } from "./model.ts";
 import { explainScope } from "./scope.ts";
 import { SKIPPED_DIRECTORIES } from "./files.ts";
 import { cutoffFor, ruleTextHash } from "./rules.ts";
@@ -101,7 +101,9 @@ export async function introspect(raw: IntrospectionInput, { client, clientOption
   let answers: Record<string, unknown> = {}, requestFailed = false;
   if (input.candidates.length) try {
     const metadata = { files: input.files, manifests: input.manifests, git: input.git, inventoryComplete: !input.issues.length && !input.omittedTrackedFiles };
-    answers = (await client.askSplitting(metadata, prepared)).answers ?? {};
+    const result = await scanSession(client).askSplitting(metadata, prepared);
+    answers = result.answers ?? {};
+    requestFailed = "refusal" in result && !!result.refusal;
   } catch { requestFailed = true; }
   const decisions = input.candidates.map((candidate, i) => ({ key: candidate.key, judgment: readIntrospectionJudgment(answers[`q${String(i).padStart(4, "0")}`]) }));
   const errors = decisions.filter((d) => !d.judgment).map((d) => ({ key: d.key, code: requestFailed ? "request-failed" as const : "unusable-answer" as const }));

@@ -1,5 +1,5 @@
 import type { AskClient, JevOptions } from "./jev.ts";
-import { createLibraryClient } from "./model.ts";
+import { createLibraryClient, scanSession } from "./model.ts";
 import type { ChoiceQuestion } from "./types.ts";
 import { planRelations, relationState, type RelationPlanOptions } from "./relation-plan.ts";
 import { parseRelationInput, readRelationJudgment, relationDigest, type RelationInput, type RelationCandidate, type RelationReport, type RelationJudgment } from "./relation-contract.ts";
@@ -25,7 +25,7 @@ export interface RelationsOptions extends RelationPlanOptions {
 export async function scanRelations(raw: RelationInput, options: RelationsOptions = {}): Promise<RelationReport> {
   const input = parseRelationInput(raw), plan = planRelations(input, options);
   const question = prepareQuestion(options.question);
-  const client = options.client ?? createLibraryClient(options.clientOptions);
+  const client = scanSession(options.client ?? createLibraryClient(options.clientOptions));
   const before = { ...client.spent };
   const candidates: RelationCandidate[] = [], errors: RelationReport["errors"] = [];
   const sources = new Map(input.sources.map((source) => [source.id, source]));
@@ -38,7 +38,7 @@ export async function scanRelations(raw: RelationInput, options: RelationsOption
       const response = await client.askSplitting(state, questions);
       judgment = readRelationJudgment(response.answers?.q0000);
       claimJudgment = readRelationJudgment(response.answers?.q0001);
-      if (!judgment || !claimJudgment) errors.push({ relationId, code: "unusable-answer" });
+      if (!judgment || !claimJudgment) errors.push({ relationId, code: "refusal" in response && response.refusal ? "request-failed" : "unusable-answer" });
     } catch { errors.push({ relationId, code: "request-failed" }); }
     const evidence = [
       ...claim.evidence.map((e) => ({ ...e, role: "specification" as const })),
