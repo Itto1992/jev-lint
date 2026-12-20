@@ -510,6 +510,47 @@ await testAsync("run: a split refusal keeps completed findings and caches only t
   } finally { rmSync(cwd, { recursive: true, force: true }); }
 });
 
+await testAsync("run: a late split error preserves completed blocking findings and both failures", async () => {
+  const { run } = await import("../src/run.ts");
+  const cwd = mkdtempSync(join(tmpdir(), "jev-late-split-"));
+  try {
+    writeFileSync(join(cwd, "changes.sql"), ["A", "B", "C", "D"].map((name, i) => `-- name: ${name} :one\nSELECT ${i};\n`).join(""));
+    writeFileSync(join(cwd, "other.sql"), "-- name: Sibling :one\nSELECT 99;\n");
+    for (const status of [503, 429, 200]) {
+      let dispatch!: () => void;
+      const sent = new Promise<void>(resolve => { dispatch = resolve; });
+      let pages = 0;
+      const client = new Jev({ apiKey: randomUUID(), baseUrl: "https://proxy.example.org", fetch: async (_, init) => {
+        const raw = String(init?.body);
+        const ids = Object.keys(JSON.parse(raw).questions);
+        if (raw.includes("SELECT 99")) {
+          await sent;
+          return new Response(null, { status: 401 });
+        }
+        if (ids.length > 1) return new Response("max_tokens_exceeded", { status: 400 });
+        if (++pages === 4) {
+          dispatch();
+          await new Promise<void>(resolve => setImmediate(resolve));
+          return new Response("{", { status });
+        }
+        return Response.json({ answers: { [ids[0]]: { type: "noul", noul: 0.95 } }, usage: { input_tokens: 10 } });
+      } });
+      const options = { cwd, rules: [blockRule({ severity: "error" })], paths: ["changes.sql", "other.sql"],
+        cachePath: join(cwd, `cache-${status}`), client, concurrency: 2 };
+      const result = await run(options);
+      assert.equal(result.errors?.length, 2);
+      assert.ok(result.errors!.some(e => /401/.test(e.error) && e.subjects === 1));
+      assert.ok(result.errors!.some(e => (status === 200 ? /JSON/.test(e.error) : e.error.includes(`HTTP ${status}`)) && e.subjects === 1));
+      assert.equal(result.stats.reported, 3);
+      assert.equal(result.stats.missing, 2);
+      assert.ok(blocks(result.findings, "error"));
+      assert.equal(result.spent.inputTokens, 30);
+      assert.equal(pages, 4);
+      assert.equal((await run({ ...options, dryRun: true })).cachedCount, 3);
+    }
+  } finally { rmSync(cwd, { recursive: true, force: true }); }
+});
+
 await testAsync("run: a split refusal counts unusable and unanswered verdicts together", async () => {
   const { run } = await import("../src/run.ts");
   const cwd = mkdtempSync(join(tmpdir(), "jev-missing-"));

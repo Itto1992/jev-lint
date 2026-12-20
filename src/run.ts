@@ -545,7 +545,7 @@ export async function run({
           return;
         }
       }
-      const res = await requests.askSplitting(batch.state, batch.questions);
+      const { response: res, failure } = await requests.askBatch(batch.state, batch.questions);
       let missing = 0;
       batch.subjects.forEach((s) => {
         // `s.id`, not the loop index: `makeBatch` assigned these ids and built
@@ -588,7 +588,7 @@ export async function run({
           });
         }
       });
-      if (res.refusal) reportFailure(batch, missing, res.refusal);
+      if (failure) reportFailure(batch, missing, failure.cause);
     } catch (err: unknown) {
       reportFailure(batch, batch.subjects.length, err);
       // Fail open: a failed batch yields no verdicts, which the gate records as
@@ -749,15 +749,15 @@ async function explainFindings(
     const questions: Record<string, Question> = {};
     for (const { subject } of asked) questions[subject.id!] = buildExplainQuestion(subject.rule, subject, subject.id!);
     try {
-      const res = await jev.askSplitting(batch.state, questions);
+      const { response: res, failure } = await jev.askBatch(batch.state, questions);
       let missing = 0;
       for (const { subject, finding } of asked) {
         const c = readChoice(res.answers, subject.id!, Object.keys(subject.rule.explain!));
         if (c) finding.explanation = { choice: c.choice, confidence: c.confidence };
-        else if (res.refusal) missing++;
+        else if (failure) missing++;
         else report(batch, 1, `missing or unusable answer for ${subject.id}`, "explain");
       }
-      if (res.refusal) report(batch, missing, res.refusal, "explain");
+      if (failure) report(batch, missing, failure.cause, "explain");
     } catch (err: unknown) {
       report(batch, asked.length, err, "explain");
     }
@@ -885,14 +885,14 @@ async function attributeFindings(
     const jev = sessionForJob();
     if (jev.refused) return markRefused();
     try {
-      const res = await jev.askSplitting(batch.state, questions);
+      const { response: res, failure } = await jev.askBatch(batch.state, questions);
       let incomplete = 0;
       for (const { subject, finding, directives } of asked) {
         const at = cutoffFor(subject.rule, cutoffs);
         const answers = directives.map((_, i) => readAnswer(res.answers, `${subject.id}-a${i}`, "noul"));
         const missing = answers.filter((a) => a === null).length;
         if (missing > 0) {
-          if (res.refusal) incomplete++;
+          if (failure) incomplete++;
           else report(batch, 1, `${subject.id}: ${missing} missing or unusable answer(s); finding kept`, "attribute");
           continue;
         }
@@ -912,9 +912,9 @@ async function attributeFindings(
           delete finding.nextCheck;
         }
       }
-      if (res.refusal) {
+      if (failure) {
         markRefused();
-        report(batch, incomplete, res.refusal, "attribute");
+        report(batch, incomplete, failure.cause, "attribute");
       }
     } catch (err: unknown) {
       if (err instanceof JevError && err.kind === "auth") markRefused();
