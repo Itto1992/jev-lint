@@ -506,8 +506,13 @@ test("config: the pre-push body lets exit 3 through the same way", () => {
   }
 });
 
+function localBin(root = ".") {
+  mkdirSync(join(root, "node_modules/.bin"), { recursive: true });
+  writeFileSync(join(root, "package-lock.json"), "{}");
+}
+
 function localCli() {
-  mkdirSync("node_modules/.bin", { recursive: true });
+  localBin();
   writeFileSync("node_modules/.bin/jev-lint", "#!/bin/sh\nexit 1\n", { mode: 0o755 });
 }
 
@@ -599,7 +604,7 @@ for (const shared of ["hooksPath", "linked worktree"]) {
       }
       git(first, "branch", "--set-upstream-to=base");
       for (const cwd of [first, second]) {
-        mkdirSync(join(cwd, "node_modules/.bin"), { recursive: true });
+        localBin(cwd);
         writeFileSync(join(cwd, "node_modules/.bin/jev-lint"), "#!/bin/sh\ntouch invoked\n", { mode: 0o755 });
         mkdirSync(join(cwd, ".jev-lint/hooks"), { recursive: true });
         writeFileSync(join(cwd, ".jev-lint/hooks/pre-commit"), initialHook(true), { mode: 0o755 });
@@ -861,7 +866,7 @@ await testAsync("config: a failed run marker permits ordinary review but blocks 
     assert.equal((await runInit(["init", "--pre-commit"])).code, 0);
     writeFileSync("mkdir", "#!/bin/sh\nexit 1\n", { mode: 0o755 });
     writeFileSync("npx", '#!/bin/sh\n[ -z "$JEV_LINT_GOOGLE_CLOUD_PROJECT" ] && exit 1\nexit 7\n', { mode: 0o755 });
-    mkdirSync("node_modules/.bin", { recursive: true });
+    localBin();
     writeFileSync("node_modules/.bin/jev-lint", "#!/bin/sh\ntouch dispatched\n", { mode: 0o755 });
     const run = () => spawnSync("git", ["hook", "run", "pre-commit"], {
       env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, TYPESAFE_API_KEY: randomUUID(), JEV_LINT_GOOGLE_CLOUD_PROJECT: "lint-project" },
@@ -885,7 +890,7 @@ await testAsync("config: active hooks block replacement and check for revoked ap
   try {
     process.chdir(dir);
     execFileSync("git", ["init", "-q"]);
-    mkdirSync("node_modules/.bin", { recursive: true });
+    localBin();
     const update = `"${process.execPath}" --experimental-strip-types "${join(here, "src/cli.ts")}" init --pre-commit --force`;
     writeFileSync("cmp", `#!/bin/sh
 command -p cmp "$@" || exit 1
@@ -1039,7 +1044,7 @@ await testAsync("config: an edited generated Cloud hook skips without sending th
     git("commit", "--allow-empty", "-qm", "Initial");
     git("branch", "base");
     git("branch", "--set-upstream-to=base");
-    mkdirSync("node_modules/.bin", { recursive: true });
+    localBin();
     for (const cli of ["npx", "node_modules/.bin/jev-lint"]) {
       writeFileSync(cli, "#!/bin/sh\ntouch sent\nexit 1\n", { mode: 0o755 });
     }
@@ -1160,8 +1165,7 @@ await testAsync("config: failed temporary directory cleanup keeps a published Cl
     process.chdir(dir);
     execFileSync("git", ["init", "-q"]);
     assert.equal((await runInit(["init", "--pre-commit"])).code, 0);
-    mkdirSync("node_modules/.bin", { recursive: true });
-    writeFileSync("node_modules/.bin/jev-lint", "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+    localCli();
     const remove = fs.rmSync;
     const failure = mock.method(fs, "rmSync", (target: fs.PathLike, options?: fs.RmOptions) => {
       if (statSync(target).isDirectory()) throw new Error("cleanup denied");
@@ -1391,8 +1395,7 @@ await testAsync("config: competing hook updates cannot revoke a pending Cloud in
   try {
     process.chdir(dir);
     execFileSync("git", ["init", "-q"]);
-    mkdirSync("node_modules/.bin", { recursive: true });
-    writeFileSync("node_modules/.bin/jev-lint", "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+    localCli();
     assert.equal((await runInit(["init", "--pre-commit", "--cloud-hook"])).code, 0);
     const run = () => spawnSync("git", ["hook", "run", "pre-commit"], {
       env: { ...process.env, JEV_LINT_GOOGLE_CLOUD_PROJECT: "lint-project" },
@@ -1535,6 +1538,30 @@ await testAsync("config: a custom ordinary launcher isolates restored bodies fro
   } finally { process.chdir(here); rmSync(dir, { recursive: true, force: true }); }
 });
 
+await testAsync("config: Cloud approval requires a lockfile at the checkout root", async () => {
+  const here = process.cwd(), dir = mkdtempSync(join(tmpdir(), "jev-lockfile-"));
+  try {
+    process.chdir(dir);
+    execFileSync("git", ["init", "-q"]);
+    localCli();
+    rmSync("package-lock.json");
+    writeFileSync("node_modules/.package-lock.json", "{}");
+    const init = () => runInit(["init", "--pre-commit", "--cloud-hook"]);
+    const result = await init();
+    assert.equal(result.code, 2);
+    assert.match(result.log, /lockfile/);
+    assert.ok(!existsSync(".git/jev-lint-cloud-pre-commit"));
+    writeFileSync("pnpm-lock.yaml", "lockfileVersion: '9.0'\n");
+    assert.equal((await init()).code, 0);
+    rmSync("pnpm-lock.yaml");
+    const run = spawnSync("git", ["hook", "run", "pre-commit"], {
+      env: { ...process.env, JEV_LINT_GOOGLE_CLOUD_PROJECT: "lint-project" },
+    });
+    assert.equal(run.status, 2);
+    assert.match(run.stderr.toString(), /--cloud-hook/);
+  } finally { process.chdir(here); rmSync(dir, { recursive: true, force: true }); }
+});
+
 await testAsync("config: Cloud approval expires when the local CLI or its installed code changes", async () => {
   const here = process.cwd(), dir = realpathSync(mkdtempSync(join(tmpdir(), "jev-cli-approval-")));
   try {
@@ -1543,9 +1570,17 @@ await testAsync("config: Cloud approval expires when the local CLI or its instal
     const cli = "node_modules/.bin/jev-lint";
     const main = "node_modules/jev-lint/dist/cli.js";
     const implementation = "node_modules/jev-lint/dist/main.js";
-    mkdirSync("node_modules/.bin", { recursive: true });
+    localBin();
     mkdirSync("node_modules/jev-lint/dist", { recursive: true });
     writeFileSync(implementation, "first");
+    writeFileSync("node_modules/jev-lint/package.json", '{"type":"module"}');
+    const yaml = "node_modules/yaml/dist/index.js", astGrep = "node_modules/jev-lint/node_modules/@ast-grep/cli/ast-grep";
+    mkdirSync("node_modules/yaml/dist", { recursive: true });
+    mkdirSync("node_modules/jev-lint/node_modules/@ast-grep/cli", { recursive: true });
+    writeFileSync("node_modules/yaml/package.json", '{"main":"dist/index.js"}');
+    writeFileSync("node_modules/jev-lint/node_modules/@ast-grep/cli/package.json", "{}");
+    writeFileSync(yaml, "first");
+    writeFileSync(astGrep, "first", { mode: 0o755 });
     writeFileSync(main, "#!/bin/sh\ntouch invoked\nexit 1\n", { mode: 0o755 });
     fs.symlinkSync("../jev-lint/dist/cli.js", cli);
     const approve = () => runInit(["init", "--pre-commit", "--cloud-hook", "--force"]);
@@ -1578,8 +1613,14 @@ await testAsync("config: Cloud approval expires when the local CLI or its instal
     writeFileSync(cli, readFileSync(main), { mode: 0o755 });
     blocks();
     assert.equal((await approve()).code, 0);
-    writeFileSync("package-lock.json", "{}");
+    writeFileSync("package-lock.json", '{"lockfileVersion":3}');
     blocks();
+    for (const file of [yaml, astGrep]) {
+      assert.equal((await approve()).code, 0);
+      accepts();
+      writeFileSync(file, "second");
+      blocks();
+    }
     assert.equal((await approve()).code, 0);
     accepts();
     fs.chmodSync(cli, 0o644);
@@ -1614,7 +1655,7 @@ await testAsync("config: a shared custom line preserves both checkouts' independ
       git("branch", "--set-upstream-to=base");
       git("config", "core.hooksPath", hooks);
     }
-    mkdirSync(join(first, "node_modules/.bin"), { recursive: true });
+    localBin(first);
     writeFileSync(join(first, "node_modules/.bin/jev-lint"), '#!/bin/sh\n[ "$JEV_LINT_CLOUD_HOOK" = 1 ] || exit 2\nexit 1\n', { mode: 0o755 });
     writeFileSync(join(dir, "npx"), '#!/bin/sh\n[ -z "$JEV_LINT_GOOGLE_CLOUD_PROJECT$JEV_LINT_CLOUD_HOOK" ] || exit 2\nexit 1\n', { mode: 0o755 });
     for (const hook of ["pre-commit", "pre-push"]) {
@@ -1666,7 +1707,7 @@ await testAsync("config: a custom hook propagates findings only while the Cloud 
     git("commit", "--allow-empty", "-qm", "Initial");
     git("branch", "base");
     git("branch", "--set-upstream-to=base");
-    mkdirSync("node_modules/.bin", { recursive: true });
+    localBin();
     writeFileSync("node_modules/.bin/jev-lint", '#!/bin/sh\n[ "$JEV_LINT_API_KEY_HOOK" = 1 ] && exit 2\nexit 1\n', { mode: 0o755 });
     for (const hook of ["pre-commit", "pre-push"]) {
       const path = `.git/hooks/${hook}`;

@@ -433,6 +433,7 @@ export class Jev implements AskClient {
     let attempt = 0;
     let limited = 0;
     const retry = async (error: JevError, retryAfter: string | null = null) => {
+      if (session?.refusal.signal.aborted) throw error;
       signal.throwIfAborted();
       if (error.kind !== "transient" || attempt >= this.retries) throw error;
       this.retried += 1;
@@ -492,9 +493,17 @@ export class Jev implements AskClient {
         });
       } catch (err: unknown) {
         clearTimeout(timer);
-        signal.throwIfAborted();
+        this.control.signal.throwIfAborted();
         await retry(err instanceof JevError ? err : new JevError(`network: ${String(err).slice(0, 200)}`, { kind: "transient" }));
         continue;
+      }
+      if (session && (res.status === 401 || res.status === 402)) {
+        clearTimeout(timer);
+        const detail = this.httpErrorDetail(res.status, "", "auth") || (res.status === 401 ? "check credentials" : "check account credits");
+        const refusal = new JevError(`HTTP ${res.status}: ${detail}`, { status: res.status, kind: "auth" });
+        session.refusal.abort(refusal);
+        void res.body?.cancel().catch(() => {});
+        throw refusal;
       }
       const resume = session && res.status === 403 ? holdDispatch(session.pending) : undefined;
       let text = "";
@@ -505,7 +514,7 @@ export class Jev implements AskClient {
           : res;
         text = await body.text();
       } catch (cause) {
-        signal.throwIfAborted();
+        this.control.signal.throwIfAborted();
         const timedOut = res.ok && ac.signal.aborted;
         readError = new JevError(`HTTP ${res.status}: ${timedOut ? "response body timed out" : "could not read response body"}`, {
           cause,
@@ -544,7 +553,7 @@ export class Jev implements AskClient {
       if (res.status === 429) {
         this.pacer.throttled();
         this.rateLimited += 1;
-        if (limited === this.rateLimitRetries) throw failure;
+        if (limited === this.rateLimitRetries || session?.refusal.signal.aborted) throw failure;
         limited += 1;
         await this.control.wait(rateLimitWait(limited, this.rateLimitWaitMs, res.headers.get("retry-after")), signal);
         continue;

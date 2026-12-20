@@ -18,6 +18,7 @@ import { isAbsolute, join } from "node:path";
 import { Jev, JevError, mapLimit, requestSession, DEFAULT_CONCURRENCY, type AskClient } from "./jev.ts";
 import { createModelClient, isGoogleSelection, modelCachePath, modelRules } from "./model.ts";
 import { resolveModel } from "./config.ts";
+import { isCloudModel } from "./google-cloud.ts";
 import { runAstGrep, buildSymbols, astGrepRuleId, ruleLanguages } from "./scan.ts";
 import { resolveSubject, widenCommentCapture } from "./state.ts";
 import { buildExplainQuestion, questionId, readAnswer, readChoice } from "./questions.ts";
@@ -616,7 +617,8 @@ export async function run({
 
   let gated = gate(results, { cutoffs, unsureBelow, loose });
   if (gated.findings.length > 0) {
-    await attributeFindings(gated.findings, batches, requests, reportFailure, cutoffs);
+    const attribution = requests.refused || isCloudModel(jev.model) ? () => requests : () => requestSession(jev);
+    await attributeFindings(gated.findings, batches, attribution, reportFailure, cutoffs);
     // Re-derived rather than patched by hand: the attribution pass can
     // retract a finding, and `collect` is what turns the findings array back
     // into the lists and the counts a report reads (see gate.ts).
@@ -826,7 +828,7 @@ function buildDirectiveQuestion(directive: Directive, id: string): Question {
 async function attributeFindings(
   findings: Finding[],
   batches: Batch[],
-  jev: ReturnType<typeof requestSession>,
+  sessionForJob: () => ReturnType<typeof requestSession>,
   report: ReportFailure,
   cutoffs: Record<string, number>,
 ): Promise<void> {
@@ -870,6 +872,7 @@ async function attributeFindings(
       }
       return;
     }
+    const jev = sessionForJob();
     if (jev.refused) return;
     try {
       const res = await jev.askSplitting(batch.state, questions);

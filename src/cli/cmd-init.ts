@@ -263,7 +263,7 @@ function installHook(opts: Options, out: Log, log: Log, which: "pre-commit" | "p
             { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
           approval = `${identity}\n${generate(true)}`;
         } catch {
-          log("Verify the project dependencies and executable ./node_modules/.bin/jev-lint before using --cloud-hook.");
+          log("Verify the root lockfile, installed dependencies and executable ./node_modules/.bin/jev-lint before using --cloud-hook.");
           return 2;
         }
       }
