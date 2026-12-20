@@ -24,7 +24,7 @@ import { resolveSubject, widenCommentCapture } from "./state.ts";
 import { buildExplainQuestion, questionId, readAnswer, readChoice } from "./questions.ts";
 import { planBatches, DEFAULT_BATCH_SIZE } from "./batch.ts";
 import { schedule, planMixed, DEFAULT_RULE_BATCH_CAP, type Schedule } from "./schedule.ts";
-import { Cache, verdictKey, contextKey, strictVerdictKey, attributionDigest, type StrictCacheScope } from "./cache.ts";
+import { Cache, verdictKey, contextKey, strictVerdictKey, attributionDigest, startInstructionRefresh, type StrictCacheScope } from "./cache.ts";
 import { isUsableAnswer } from "./questions.ts";
 import type { RequestControls } from "./request-control.ts";
 import { gate, collect } from "./gate.ts";
@@ -422,7 +422,9 @@ export async function run({
   const { subjects, symbols, sources, tests, stderr, skippedByDiff, excluded, undeclared, duplicateGrammars, ignored, unpaired } = collected;
   const commitStats = commits && "commits" in collected ? (collected as { commits: RunResult["commits"] }).commits : undefined;
 
-  const cache = persistTo ? Cache.load(persistTo) : new Cache(null);
+  const cloud = isCloudModel(client?.model);
+  const instructionRefresh = cloud && force && persistTo ? startInstructionRefresh() : undefined;
+  const cache = persistTo ? Cache.load(persistTo, client?.model) : new Cache(null);
   // Under `auto` the axis is decided per rule, and the axis is part of what
   // the model saw -- so the cache key needs the axis this subject actually
   // took, not the mode that was requested.
@@ -442,7 +444,6 @@ export async function run({
   // evidence, and a better excerpt of them is a new question.
   const evidence = (s: Subject): string | null =>
     s.arm === "paired" ? (tests?.get(s.file) ?? []).map((t) => `${t.path}\u0000${t.code}`).join("\u0001") : null;
-  const cloud = isCloudModel(client?.model);
   const verdictText = (s: Subject): string => {
     if (!s.commit) return s.text;
     if (cloud && s.instructions) {
@@ -591,7 +592,7 @@ export async function run({
               ? s.key!
               : verdictKey(s.rule, batch.arm, s.text, effectiveAxis(s), s.promoted ? (s.matchText ?? null) : null, contextKey(s, batch.arm, evidence(s)), s.captured);
           cache.set(storeKey, answer, {
-            ...(cloud && s.rule.subject === "change" && { instructionGeneration: force ? 1 : 0 }),
+            ...(cloud && s.rule.subject === "change" && { instructionGeneration: force ? 1 : 0, instructionRefresh }),
             rule: s.rule.id,
             draft: ruleTextHash(s.rule),
             arm: batch.arm,

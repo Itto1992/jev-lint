@@ -38,10 +38,11 @@
  *     rule or invent a finding. It belongs next to the rule files in review,
  *     not in a build-artifact directory.
  */
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { statSync } from "node:fs";
 import { Ledger, compareOrder, isLedgerTime, type Resolved } from "./ledger.ts";
 import { ruleTextHash } from "./rules.ts";
+import { isCloudModel } from "./jev.ts";
 import { validInstructionScores } from "./questions.ts";
 import type { Answer, Batch, CacheEntry, Grouping, InstructionScores, LedgerOrder, Question, Rule, RuleKind, StateArm, Subject } from "./types.ts";
 
@@ -69,6 +70,11 @@ export const OLD_CACHE_PATH = ".jev-lint-cache.json";
  * carrying its dead weight forever.
  */
 export const CACHE_SCHEMA = "jev-lint-cache-4";
+export const CLOUD_CACHE_SCHEMA = "jev-lint-google-cloud-cache-1";
+
+export function cacheNamespace(model?: string | null): string {
+  return isCloudModel(model) ? CLOUD_CACHE_SCHEMA : CACHE_SCHEMA;
+}
 
 /**
  * What a subject's question shows beyond its text, at this arm: the part of
@@ -146,6 +152,14 @@ export function readCacheEntry(raw: unknown): CacheEntry | null {
   return e && typeof e === "object" && typeof e.value === "number" && Number.isFinite(e.value) && typeof e.kind === "string" ? (e as CacheEntry) : null;
 }
 
+let lastRefresh = 0;
+
+export function startInstructionRefresh(): string {
+  const micros = Math.floor((performance.timeOrigin + performance.now()) * 1000);
+  lastRefresh = Math.max(micros, lastRefresh + 1);
+  return `${String(lastRefresh).padStart(16, "0")}-${randomUUID()}`;
+}
+
 function generation(entry: CacheEntry): number {
   const n = entry.instructionGeneration;
   return typeof n === "number" && Number.isSafeInteger(n) && n > 0 ? n : 0;
@@ -174,8 +188,11 @@ readCacheEntry.merge = (latest: Resolved<CacheEntry>, earlier?: Resolved<CacheEn
   const a = withOrder(latest);
   if (!earlier) return a;
   const b = withOrder(earlier);
-  const refresh = generation(a.value) - generation(b.value);
-  if (refresh !== 0) return refresh > 0 ? a : b;
+  const difference = generation(a.value) - generation(b.value);
+  if (difference !== 0) return difference > 0 ? a : b;
+  const left = typeof a.value.instructionRefresh === "string" ? a.value.instructionRefresh : "";
+  const right = typeof b.value.instructionRefresh === "string" ? b.value.instructionRefresh : "";
+  if (left !== right) return left > right ? a : b;
   const [winner, other] = compareOrder(a, b) >= 0 ? [a, b] : [b, a];
   const base = winner.value.attribution, previous = other.value.attribution;
   if (!previous) return winner;
@@ -217,7 +234,7 @@ export class Cache {
     this.ledger = null;
   }
 
-  static load(path: string = DEFAULT_CACHE_PATH): Cache {
+  static load(path: string = DEFAULT_CACHE_PATH, model?: string | null): Cache {
     const cache = new Cache(path);
     try {
       if (statSync(path).isFile()) {
@@ -226,9 +243,10 @@ export class Cache {
         return cache;
       }
     } catch { /* missing: an empty ledger */ }
-    let ledger = Ledger.load(path, CACHE_SCHEMA, readCacheEntry);
+    const namespace = cacheNamespace(model);
+    let ledger = Ledger.load(path, namespace, readCacheEntry);
     for (let attempt = 1; attempt < 3 && ledger.changedDuringLoad; attempt++) {
-      ledger = Ledger.load(path, CACHE_SCHEMA, readCacheEntry);
+      ledger = Ledger.load(path, namespace, readCacheEntry);
     }
     cache.ledger = ledger;
     for (const e of ledger.entries()) cache.entries.set(e.key, e.value);
@@ -294,7 +312,10 @@ export class Cache {
     });
     const attribution = { digest, values, orders };
     if (this.pending.get(key) === entry) entry.attribution = attribution;
-    else this.stage(key, { ...entry, attribution, at: checked.at });
+    else {
+      const verdictOrder = this.ledger?.storedOrder(key) ?? entry.verdictOrder;
+      this.stage(key, { ...entry, attribution, verdictOrder, at: verdictOrder?.at ?? entry.at });
+    }
   }
 
   private readonly pending = new Map<string, CacheEntry>();
@@ -303,18 +324,21 @@ export class Cache {
   save({ model = null }: { model?: string | null } = {}): boolean {
     if (!this.path) return false;
     try {
-      const ledger = this.ledger ?? Ledger.load(this.path, CACHE_SCHEMA, readCacheEntry);
+      const ledger = this.ledger ?? Ledger.load(this.path, cacheNamespace(model), readCacheEntry);
       this.ledger = ledger;
       // A key the ledger cannot hold is one lost verdict, not a lost save.
       for (const [key, entry] of this.pending) {
         const previous = ledger.get(key);
-        if (typeof previous?.at === "string" && entry.at && (entry.attribution || previous.attribution)) {
+        if (!entry.verdictOrder && typeof previous?.at === "string" && entry.at && (entry.attribution || previous.attribution)) {
           const last = Date.parse(previous.at);
           if (Date.parse(entry.at) <= last) entry.at = new Date(last + 1).toISOString();
         }
         try { ledger.put(key, entry, entry.at); } catch { /* skipped */ }
       }
       ledger.flush({ model });
+      for (const [key, entry] of this.pending) {
+        if (entry.attribution) this.entries.set(key, ledger.get(key) ?? entry);
+      }
       this.pending.clear();
       return true;
     } catch (err: unknown) {

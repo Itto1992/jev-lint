@@ -792,6 +792,7 @@ export interface CacheEntry {
   verdictOrder?: LedgerOrder;
   attribution?: { digest: string; values: InstructionScores; orders?: (LedgerOrder | null)[] };
   instructionGeneration?: number;
+  instructionRefresh?: string;
   confidence: number | null;
   kind: RuleKind;
   rule?: string;

@@ -67,6 +67,41 @@ test("cache: an older generation cannot advance a newer verdict's ordering metad
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+test("cache: adding instruction scores after save keeps the original verdict time", () => {
+  const dir = mkdtempSync(join(tmpdir(), "jev-original-"));
+  try {
+    const cache = Cache.load(dir);
+    const load = () => Ledger.load(dir, CACHE_SCHEMA, readCacheEntry);
+    cache.set("item", { value: 0.1, kind: "noul", confidence: null });
+    assert.ok(cache.save());
+    const at = load().entries()[0]!.at;
+    cache.setAttribution("item", "context", [0.9, null]);
+    assert.ok(cache.save());
+    load().compact();
+    assert.equal(load().entries()[0]!.at, at);
+    assert.deepEqual(Cache.load(dir).getAttribution("item", "context", 2), [0.9, null]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("cache: adding scores to a loaded verdict cannot displace a newer verdict", () => {
+  const dir = mkdtempSync(join(tmpdir(), "jev-original-"));
+  try {
+    const load = () => Ledger.load(dir, CACHE_SCHEMA, readCacheEntry);
+    const ledger = load();
+    const at = "2020-01-01T00:00:01Z";
+    ledger.put("item", { value: 0.1, kind: "noul", confidence: null, at }, at);
+    ledger.flush();
+    const older = Cache.load(dir);
+    writeVersion(dir, "new", "2020-01-01T00:00:02Z", 0.9, 0, [null, 0.8]);
+    older.setAttribution("item", "context", [0.9, null]);
+    assert.ok(older.save());
+    load().compact();
+    const cache = Cache.load(dir);
+    assert.equal(cache.get("item", "noul")?.value, 0.9);
+    assert.deepEqual(cache.getAttribution("item", "context", 2), [0.9, 0.8]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("cache: malformed ordering metadata cannot invalidate the verdict during compaction", () => {
   const dir = mkdtempSync(join(tmpdir(), "jev-order-invalid-"));
   try {
@@ -75,7 +110,9 @@ test("cache: malformed ordering metadata cannot invalidate the verdict during co
       verdictOrder: { at: "1", file: "x" }, attribution: { digest: "context", values: [0.9] } });
     ledger.flush();
     ledger.compact();
-    assert.deepEqual(Cache.load(dir).getAttribution("item", "context", 1), [0.9]);
+    const cache = Cache.load(dir);
+    assert.equal(cache.get("item", "noul")?.value, 0.9);
+    assert.deepEqual(cache.getAttribution("item", "context", 1), [0.9]);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
