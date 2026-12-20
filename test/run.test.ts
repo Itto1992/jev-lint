@@ -1076,6 +1076,122 @@ await testAsync("run: a refusal still lets an empty instruction list retract a c
   } finally { rmSync(cwd, { recursive: true, force: true }); }
 });
 
+await testAsync("run: Cloud keeps a confirmed instruction when the next page exhausts its retries", async () => {
+  const { run } = await import("../src/run.ts");
+  const cwd = changeFixture();
+  const restore = stubCloudLogin(cwd);
+  try {
+    let recover = false;
+    const checked: string[] = [];
+    const client = new Gemini({ cloudProject: "lint-project", model: "gemini-decision-2", retries: 1,
+      fetch: async (_, init) => {
+        const { questions } = JSON.parse(String(init?.body));
+        if (Object.keys(questions).length > 1) return new Response("max_tokens_exceeded", { status: 400 });
+        const body = JSON.parse(questions.q0.instructions).body;
+        if (body) checked.push(body);
+        const last = body?.includes("changelog");
+        if (last && !recover) return new Response(null, { status: 503, headers: { "retry-after": "0" } });
+        return Response.json({ answers: { q0: { type: "noul", noul: last ? 0.1 : 0.9 } },
+          usage: { total_input_tokens: 10, total_output_tokens: 0 } });
+      },
+    });
+    const options = { cwd, client, rules: [changeRule({ severity: "error" })], paths: [], commits: { range: "HEAD" },
+      cachePath: join(cwd, "verdicts") };
+    const first = await run(options);
+    assert.match(first.errors![0].error, /503/);
+    assert.ok(!first.credentialRefused);
+    assert.equal(checked.filter(s => s.includes("changelog")).length, 2);
+    assert.ok(blocks(first.findings, "error"));
+    assert.match(first.findings[0]!.violates![0].body, /left-pad/);
+    recover = true;
+    checked.length = 0;
+    const resumed = await run(options);
+    assert.ok(blocks(resumed.findings, "error"));
+    assert.equal(resumed.errors?.length, 0);
+    assert.equal(checked.length, 1);
+    assert.match(checked[0]!, /changelog/);
+    await run(options);
+    assert.equal(checked.length, 1);
+  } finally { restore(); rmSync(cwd, { recursive: true, force: true }); }
+});
+
+await testAsync("run: Cloud replay rechecks every repeated change under the instructions in force at that commit", async () => {
+  const { run, buildRecord } = await import("../src/run.ts");
+  const { cmdReplay } = await import("../src/cli/cmd-replay.ts");
+  const { parseArgs } = await import("../src/cli/args.ts");
+  for (const revised of [false, true]) {
+    const original = { "AGENTS.md": "Keep the changelog updated.\n", "a.ts": "export const a = 0;\n" };
+    const update = { "a.ts": "export const a = 1;\n" };
+    const cwd = tempRepo([
+      { message: "Initial", files: original },
+      { message: "Update", files: update },
+      { message: "Revert", files: revised ? { ...original, "AGENTS.md": "Preserve the public API.\n" } : original },
+      { message: "Reapply", files: update },
+    ]);
+    try {
+      const client = fakeClient(q => String(q.body).includes("public API") ? 0.1 : 0.6);
+      client.model = "google-cloud:gemini-decision-2@lint-project";
+      const rule = changeRule({ severity: "error", at: 0.8 });
+      const opts = { cwd, rules: [rule], paths: [], commits: { range: "HEAD~3..HEAD" },
+        cachePath: join(cwd, "verdicts"), recordInstructions: true, client };
+      const cold = await run(opts);
+      assert.equal(cold.stats.subjects, 3);
+      assert.equal(cold.stats.reported, 0);
+      assert.equal(cold.errors?.length, 0);
+      const path = join(cwd, "record.json");
+      writeFileSync(path, JSON.stringify(buildRecord(cold, { arm: null, cutoffs: {}, unsureBelow: null })));
+      const args = parseArgs([path, "--json", "--at", `${rule.id}=0.5`], { color: false });
+      let json = "";
+      assert.equal(cmdReplay(args, s => { json += s; }, () => {}), 1);
+      const replay = JSON.parse(json);
+      assert.equal(replay.stats.missing, 0);
+      assert.equal(replay.stats.reported, revised ? 1 : 3);
+      const count = revised ? 3 : 2;
+      assert.equal(client.asked.length, 2 * count);
+      const warm = await run({ ...opts, cutoffs: { [rule.id]: 0.5 } });
+      assert.equal(warm.stats.reported, replay.stats.reported);
+      assert.equal(warm.cachedCount, 3);
+      assert.equal(client.asked.length, 2 * count);
+      const fresh = await run({ ...opts, force: true, cutoffs: { [rule.id]: 0.5 } });
+      assert.equal(fresh.stats.reported, replay.stats.reported);
+      assert.ok(fresh.findings.every(f => f.violates?.length === 1));
+      assert.equal(client.asked.length, 4 * count);
+    } finally { rmSync(cwd, { recursive: true, force: true }); }
+  }
+});
+
+await testAsync("run: a late instruction answer cannot undo a forced Cloud check", async () => {
+  const { run } = await import("../src/run.ts");
+  const cwd = changeFixture();
+  try {
+    const client = fakeClient(q => q.instruction ? 0.1 : 0.6);
+    client.model = "google-cloud:gemini-decision-2@lint-project";
+    const rule = changeRule({ severity: "error", at: 0.8 });
+    const opts = { cwd, client, rules: [rule], paths: [], commits: { range: "HEAD" }, cachePath: join(cwd, "cache") };
+    assert.equal((await run(opts)).stats.reported, 0);
+    let release!: () => void, waiting!: () => void;
+    const dispatched = new Promise<void>(resolve => { waiting = resolve; });
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    const late = fakeClient(() => 0.9);
+    late.model = client.model;
+    const ask = late.askSplitting;
+    late.askSplitting = async (...args) => { waiting(); await pending; return ask(...args); };
+    const cutoffs = { [rule.id]: 0.5 };
+    const prior = run({ ...opts, client: late, cutoffs });
+    await Promise.race([dispatched, prior.then(() => assert.fail("missing instruction request"))]);
+    try {
+      assert.equal((await run({ ...opts, cutoffs, force: true })).stats.reported, 0);
+    } finally { release(); }
+    assert.equal((await prior).stats.reported, 1);
+    const count = client.asked.length;
+    const warm = await run({ ...opts, cutoffs });
+    assert.equal(warm.stats.reported, 0);
+    assert.equal(warm.stats.missing, 0);
+    assert.equal(client.asked.length, count);
+    assert.equal(warm.cachedCount, 1);
+  } finally { rmSync(cwd, { recursive: true, force: true }); }
+});
+
 await testAsync("run: Cloud replays complete instruction evidence at a new threshold without another request", async () => {
   const { run } = await import("../src/run.ts");
   const cwd = changeFixture();

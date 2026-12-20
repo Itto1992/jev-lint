@@ -1,5 +1,7 @@
 import { strict as assert } from "node:assert";
-import { mkdtempSync, writeFileSync, rmSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
+import fs, { mkdtempSync, writeFileSync, rmSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import { mock } from "node:test";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Cache, CACHE_SCHEMA, readCacheEntry, verdictKey, contextKey } from "../src/cache.ts";
@@ -7,6 +9,58 @@ import { Ledger } from "../src/ledger.ts";
 import type { Answer, StateArm } from "../src/types.ts";
 import { scoreRule, subjectOf, answer } from "./builders.ts";
 import { test } from "./harness.ts";
+
+test("cache: overlapping instruction checks keep each completed answer across compaction", () => {
+  const dir = mkdtempSync(join(tmpdir(), "jev-overlap-"));
+  try {
+    const initial = Cache.load(dir);
+    const verdict = { value: 0.95, confidence: null, kind: "noul" as const };
+    initial.set("same", verdict);
+    assert.ok(initial.save());
+    const first = Cache.load(dir), second = Cache.load(dir);
+    first.setAttribution("same", "context", [0.9, null, null]);
+    second.setAttribution("same", "context", [null, 0.1, null]);
+    assert.ok(first.save());
+    assert.ok(second.save());
+    const joined = () => Cache.load(dir).getAttribution("same", "context", 3);
+    assert.deepEqual(joined(), [0.9, 0.1, null]);
+    Ledger.load(dir, CACHE_SCHEMA, readCacheEntry).compact();
+    assert.deepEqual(joined(), [0.9, 0.1, null]);
+    const delayed = Cache.load(dir);
+    const refreshed = Cache.load(dir);
+    refreshed.set("same", verdict);
+    refreshed.setAttribution("same", "context", [null, 0.2, null]);
+    assert.ok(refreshed.save());
+    assert.deepEqual(joined(), [null, 0.2, null]);
+    delayed.setAttribution("same", "context", [0.9, 0.1, 0.6]);
+    assert.ok(delayed.save());
+    assert.deepEqual(joined(), [null, 0.2, null]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("cache: a reader keeps instruction checks when compaction replaces the listed files", () => {
+  const dir = mkdtempSync(join(tmpdir(), "jev-compact-"));
+  try {
+    const cache = Cache.load(dir);
+    cache.set("same", { value: 0.9, confidence: null, kind: "noul" });
+    cache.setAttribution("same", "context", [0.9, null]);
+    assert.ok(cache.save());
+    const ledger = Ledger.load(dir, CACHE_SCHEMA, readCacheEntry);
+    const list = fs.readdirSync;
+    let compact = true;
+    const overlapping = mock.method(fs, "readdirSync", (path: string) => {
+      const names = list(path);
+      if (path === dir && compact) { compact = false; ledger.compact(); }
+      return names;
+    });
+    try {
+      syncBuiltinESMExports();
+      const snapshot = Cache.load(dir);
+      assert.deepEqual(snapshot.getAttribution("same", "context", 2), [0.9, null]);
+      assert.equal(snapshot.loadError, null);
+    } finally { overlapping.mock.restore(); syncBuiltinESMExports(); }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
 
 test("cache: stale compaction cannot hide newer instruction evidence after a clock rollback", () => {
   const dir = mkdtempSync(join(tmpdir(), "jev-stale-"));

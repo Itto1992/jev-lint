@@ -643,7 +643,7 @@ export class Jev implements AskClient {
 
   protected async askParts(state: unknown, questions: Record<string, Question>, size: number, untilRefused?: AbortSignal) {
     const entries = Object.entries(questions);
-    const stopped = untilRefused && sessions.get(untilRefused)?.stopped;
+    const inSession = untilRefused && sessions.has(untilRefused);
     const merged: SystemOneResponse = { answers: {}, usage: { input_tokens: 0, output_tokens: 0 } };
     let completed = false;
     const collect = (part: SystemOneResponse) => {
@@ -661,7 +661,7 @@ export class Jev implements AskClient {
       } catch (error) {
         if (error instanceof SplitFailure) collect(error.completed);
         const cause = error instanceof SplitFailure ? error.cause : error instanceof InterruptedRetry ? error.refusal : error;
-        if (!completed || (!stopped?.aborted && !(cause instanceof JevError && cause.kind === "auth"))) throw error;
+        if (!completed || (!inSession && !(cause instanceof JevError && cause.kind === "auth"))) throw error;
         throw new SplitFailure(cause, merged);
       }
     }

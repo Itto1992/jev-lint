@@ -534,7 +534,12 @@ await testAsync("jev: unrelated split failures still reach the caller", async ()
     if (names[0] === "b") return new Response(null, { status: 503 });
     return Response.json({ answers: { a: { type: "noul", noul: 0.9 } } });
   } }));
-  await assert.rejects(session.askSplitting({}, { a: request.q, b: request.q }), /503/);
+  const questions = { a: request.q, b: request.q };
+  const { response, failure } = await session.askBatch({}, questions);
+  assert.deepEqual(Object.keys(response.answers!), ["a"]);
+  assert.ok(failure?.cause instanceof JevError && failure.cause.status === 503);
+  await assert.rejects(session.askSplitting({}, questions), (error: unknown) =>
+    error instanceof JevError && error.status === 503 && /503/.test(error.message));
   assert.equal(session.refused, false);
 });
 

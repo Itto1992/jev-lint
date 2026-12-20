@@ -70,7 +70,9 @@ export function cmdLedger(opts: Options, out: Log, log: Log, { baseDir, cachePat
         if (!dir) throw new Error("the verdict cache is disabled; name a ledger with --ledger");
         const verdicts = Ledger.load(dir, CACHE_SCHEMA, readCacheEntry);
         // A directory of document judgments compacts too; without a manifest it only loses duplicates.
-        summary = run<unknown>(verdicts.sources.length ? verdicts : loadDocumentLedger(dir, opts.model), null, opts.dryRun);
+        summary = verdicts.sources.length
+          ? run(verdicts, null, opts.dryRun)
+          : run(loadDocumentLedger(dir, opts.model), null, opts.dryRun);
       }
       if (opts.format === "json") out(JSON.stringify(summary, null, 2));
       else out(`${opts.dryRun ? "would keep" : "kept"} ${summary.kept} entr${summary.kept === 1 ? "y" : "ies"} and drop ${summary.dropped}, folding ${summary.files} file(s) in ${summary.dir}`);

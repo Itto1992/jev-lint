@@ -331,11 +331,13 @@ fi
 
 If Google Cloud rejects the credential during staged code review, the
 installed Cloud pre-commit hook checks the staged change using cached
-verdicts only. A single confirmed instruction violation still blocks at
-the configured threshold, even if some instructions have no answer.
-If no violation has been confirmed and answers are missing, the change
-appears as an advisory. Restore access and rerun to check the remaining
-instructions. Other request failures let the second check use live requests.
+verdicts only. A missing whole-change score counts as a missing verdict.
+The hook checks individual instructions only when the whole-change score
+reaches the rule's cutoff. For a blocking rule, one instruction at or above
+that cutoff stops the commit even if other answers are missing. If the
+instruction check is incomplete and no violation is confirmed, the change
+appears as an advisory. Restore access and rerun to finish the check.
+Other request failures let the second check use live requests.
 
 The output still says `N without a verdict`, and that line is never noise:
 it is how you know the run had nothing to say rather than nothing to
