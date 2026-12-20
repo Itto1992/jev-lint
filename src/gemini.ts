@@ -1,4 +1,4 @@
-import { Jev, JevError, fromEnv, type JevOptions } from "./jev.ts";
+import { Jev, JevError, fromEnv, type JevErrorKind, type JevOptions } from "./jev.ts";
 import { CLOUD_MODEL, cloudAuthorization, cloudEndpoint, cloudModelIdentity, cloudProject, type CloudAuthorization } from "./google-cloud.ts";
 import type { Criterion, Question, SystemOneResponse } from "./types.ts";
 
@@ -25,26 +25,6 @@ function requestBody(model: GeminiModel, state: unknown, questions: Record<strin
         : question.criteria,
     }])),
   };
-}
-
-function bearerRefusal(header: string): boolean {
-  const fields = /((?:[^",]|"(?:[^"\\]|\\.)*")*)(?:,|$)/gy;
-  let bearer = false;
-  for (const [, raw] of header.matchAll(fields)) {
-    const field = raw.trim();
-    if (!field) continue;
-    const parameter = /^(?:([^\s=]+)\s+)?([^\s=]+)\s*=\s*(.+)$/.exec(field);
-    if (!parameter) {
-      bearer = /^Bearer$/i.test(field);
-      continue;
-    }
-    const [, scheme, name, value] = parameter;
-    if (scheme) bearer = scheme.toLowerCase() === "bearer";
-    if (!bearer || name.toLowerCase() !== "error") continue;
-    const error = value.startsWith('"') && value.endsWith('"') ? value.slice(1, -1).replace(/\\(.)/g, "$1") : value;
-    if (error === "insufficient_scope" || error === "invalid_token") return true;
-  }
-  return false;
 }
 
 class RejectedAdcToken extends JevError {}
@@ -98,9 +78,12 @@ export class Gemini extends Jev {
   }
   override get endpointIdentity(): string { return this.endpoint; }
   override get usd(): number { return this.estimateUsd(this.inputTokens); }
-  protected override unreadableResponseKind(response: Response) {
-    if (this.cloudProject && response.status === 403 && bearerRefusal(response.headers.get("www-authenticate") ?? "")) return "auth";
-    return super.unreadableResponseKind(response);
+  protected override forbiddenKind(body: string): JevErrorKind {
+    if (!this.cloudProject) return "auth";
+    try {
+      const status = JSON.parse(body)?.error?.status;
+      return status === "PERMISSION_DENIED" || status === "UNAUTHENTICATED" ? "auth" : "other";
+    } catch { return "other"; }
   }
   protected override httpErrorDetail(status: number, body: string, kind = Jev.classify(status, body)): string {
     if (this.cloudProject && (status === 401 || status === 403)) {

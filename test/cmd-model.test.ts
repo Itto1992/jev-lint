@@ -418,7 +418,8 @@ await testAsync("cmd-model: Google Cloud uses local ADC only on cache misses and
 await testAsync("cmd-model: Google Cloud holds queued sends until a JSON-labeled 403 is classified", async () => {
   await project(async () => {
     stubAdc();
-    for (const body of ["<html>proxy</html>", '{"error":"denied"}', null]) {
+    const refusal = '{"error":{"code":403,"status":"PERMISSION_DENIED"}}';
+    for (const body of ["<html>proxy</html>", '{"error":"denied"}', null, refusal]) {
       let sends = 0, early = false, read = false, started!: () => void, allow!: () => void;
       const waiting = new Promise<void>(resolve => { started = resolve; });
       const permission = new Promise<void>(resolve => { allow = resolve; });
@@ -449,7 +450,7 @@ await testAsync("cmd-model: Google Cloud holds queued sends until a JSON-labeled
       const [queued, blocked] = await Promise.allSettled([pending, session.askSplitting({}, questions)]);
       assert.ok(blocked.status === "rejected" && /403/.test(blocked.reason.message));
       assert.equal(early, false);
-      if (body === null || body.startsWith("<")) {
+      if (body !== refusal) {
         assert.equal(sends, 2);
         assert.equal(queued.status, "fulfilled");
       } else {
@@ -463,7 +464,7 @@ await testAsync("cmd-model: Google Cloud holds queued sends until a JSON-labeled
 await testAsync("cmd-model: Google Cloud recognizes explicit Bearer refusals across challenges and parameter orders", async () => {
   await project(async () => {
     stubAdc();
-    for (const [challenge, refused] of [
+    for (const readable of [true, false]) for (const [challenge, refused] of [
       ['Bearer realm="cloud", scope="predict", error="insufficient_scope"', true],
       ['Basic realm="proxy", bEaReR scope="read,write", ERROR = invalid_token', true],
       ['Bearer error_description="proxy, \\"denied\\"", error="invalid_token"', true],
@@ -476,7 +477,7 @@ await testAsync("cmd-model: Google Cloud recognizes explicit Bearer refusals acr
       const session = requestSession(new Gemini({ cloudProject: "lint-project", model: "gemini-decision-2",
         fetch: async () => {
           if (++sent > 1) return cleanBatch();
-          return new Response(new ReadableStream({ start(controller) { controller.error(new Error("interrupted")); } }),
+          return new Response(readable ? "Blocked" : new ReadableStream({ start(controller) { controller.error(new Error("interrupted")); } }),
             { status: 403, headers: { "www-authenticate": challenge } });
         },
       }));
@@ -520,23 +521,30 @@ await testAsync("cmd-model: Google Cloud bounds stalled 403 reads even when canc
   });
 });
 
-await testAsync("cmd-model: Google Cloud continues after a proxy's HTML 403 but stops on API permission errors", async () => {
+await testAsync("cmd-model: Google Cloud continues after a request-local 403 but stops on API permission errors", async () => {
   await project(async () => {
     const token = stubAdc();
     writeFileSync("src/b.ts", "export function square(x: number) { return x * x; }\n");
-    for (const html of [true, false]) for (const json of [false, true]) {
+    for (const [body, refused] of [
+      [`<html>${token}</html>`, false], [token, false], [JSON.stringify({ error: token }), false],
+      [JSON.stringify({ error: { code: 403, message: token } }), false],
+      [JSON.stringify({ error: { code: 403, status: "INVALID_ARGUMENT", message: token } }), false],
+      [JSON.stringify({ error: { code: 403, status: "PERMISSION_DENIED", message: token } }), true],
+      [JSON.stringify({ error: { code: 403, status: "UNAUTHENTICATED", message: token } }), true],
+    ] as const) for (const json of [false, true]) {
       let sent = 0;
       globalThis.fetch = async () => {
-        if (++sent === 1) return new Response(html ? `<html>${token}</html>` : JSON.stringify({ error: token }), {
+        if (++sent === 1) return new Response(body, {
           status: 403, headers: json ? { "content-type": "application/json" } : {},
         });
         return cleanBatch();
       };
       const result = await cli([...cloudArgs, "--model", cloudModel, "--concurrency", "1", "--force"]);
       assert.equal(result.code, 3);
-      assert.equal(sent, html ? 2 : 1);
-      assert.equal(result.value.stats.missing, html ? 1 : 2);
-      if (html) assert.match(JSON.stringify(result.value), /proxy or firewall/);
+      assert.equal(sent, refused ? 1 : 2);
+      assert.equal(result.value.stats.missing, refused ? 2 : 1);
+      if (body.startsWith("<")) assert.match(JSON.stringify(result.value), /proxy or firewall/);
+      else assert.doesNotMatch(JSON.stringify(result.value), /HTML/);
       assert.ok(!JSON.stringify(result).includes(token));
     }
   });
