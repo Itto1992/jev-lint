@@ -284,6 +284,11 @@ export function requestSession(client: AskClient) {
   };
 }
 
+interface PreparedRequest {
+  transport: typeof fetch;
+  isCurrent?: () => boolean;
+}
+
 interface DispatchSlot {
   release(): void;
   delay(): number;
@@ -415,7 +420,7 @@ export class Jev implements AskClient {
   protected measuredUsd(tokens: number, _usage: unknown): number { return this.estimateUsd(tokens); }
   protected waitForRequest(ms: number, signal?: AbortSignal): Promise<void> { return this.control.wait(ms, signal); }
   protected reserveSlot?(signal: AbortSignal): Promise<DispatchSlot | undefined>;
-  protected async beforeRequest(_signal: AbortSignal): Promise<typeof fetch | void> {}
+  protected async beforeRequest(_signal: AbortSignal): Promise<PreparedRequest | void> {}
   protected httpErrorDetail(_status: number, body: string, _kind?: JevErrorKind): string { return body.slice(0, 240); }
   get endpointIdentity(): string { return this.baseUrl; }
 
@@ -454,9 +459,9 @@ export class Jev implements AskClient {
     };
     for (;;) {
       signal.throwIfAborted();
-      let transport: typeof fetch;
+      let prepared: PreparedRequest | void;
       try {
-        transport = await abortable(this.beforeRequest(signal), signal) ?? this.transport;
+        prepared = await abortable(this.beforeRequest(signal), signal);
       } catch (cause) {
         signal.throwIfAborted();
         if (cause instanceof JevError) await retry(cause);
@@ -468,6 +473,7 @@ export class Jev implements AskClient {
       await this.pacer.take(estimated, signal);
       let slot: DispatchSlot | undefined;
       let release: (() => void) | undefined;
+      let committed = false;
       try {
         if (this.reserveSlot) slot = await this.reserveSlot(signal);
         const reservation = await this.control.reserve(estimated, this.estimateUsd(estimated), signal);
@@ -481,13 +487,17 @@ export class Jev implements AskClient {
           }
           await reservation.revalidate();
         }
+        if (prepared?.isCurrent?.() === false) continue;
         reservation.commit();
-      } catch (error) {
-        release?.();
-        slot?.release();
-        this.pacer.settle(estimated, 0);
-        throw error;
+        committed = true;
+      } finally {
+        if (!committed) {
+          release?.();
+          slot?.release();
+          this.pacer.settle(estimated, 0);
+        }
       }
+      const transport = prepared?.transport ?? this.transport;
       const started = Date.now();
       const ac = new AbortController();
       const timer = setTimeout(() => ac.abort(), this.timeoutMs);

@@ -571,6 +571,43 @@ await testAsync("cmd-model: Google Cloud renews rejected ADC once and shares the
   });
 });
 
+await testAsync("cmd-model: a queued request rechecks permission and sends only with the renewed ADC", async () => {
+  await project(async () => {
+    const expired = stubAdc(), fresh = randomUUID();
+    let waiting!: () => void, release!: () => void;
+    const queued = new Promise<void>(resolve => { waiting = resolve; });
+    const permit = new Promise<void>(resolve => { release = resolve; });
+    let stale = 0, renewed = 0, approved = false;
+    const client = new Gemini({ cloudProject: "lint-project", model: "gemini-decision-2", budget: { maxRequests: 3 },
+      beforeSend: async ({ request }) => {
+        if (request === 1) { waiting(); await permit; }
+        else if (renewed) approved = true;
+      },
+      fetch: async (_, init) => {
+        const header = new Headers(init?.headers).get("authorization");
+        if (header === `Bearer ${expired}`) {
+          if (++stale > 1) return Response.json({ error: { status: "PERMISSION_DENIED" } }, { status: 403 });
+          process.env.JEV_TEST_GOOGLE_KEY = fresh;
+          return new Response(null, { status: 401 });
+        }
+        if (header !== `Bearer ${fresh}`) throw new Error("unexpected authorization");
+        if (renewed && !approved) throw new Error("missing approval for the renewed credential");
+        renewed++;
+        return cleanBatch();
+      },
+    });
+    const session = requestSession(client);
+    const ask = () => session.askSplitting({}, { n: { type: "noul", instructions: {}, criteria: { true: "yes", false: "no" } } });
+    const pending = ask();
+    await queued;
+    assert.ok((await ask()).answers?.n);
+    release();
+    assert.ok((await pending).answers?.n);
+    assert.equal(stale, 1);
+    assert.equal(renewed, 2);
+  });
+});
+
 await testAsync("cmd-model: a delayed refusal for superseded ADC leaves queued work on the new credential available", async () => {
   await project(async () => {
     for (const bearer of [false, true]) {
