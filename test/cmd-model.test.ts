@@ -11,6 +11,7 @@ import { Gemini } from "../src/gemini.ts";
 import { Jev, JevError, requestSession } from "../src/jev.ts";
 import { modelCachePath } from "../src/model.ts";
 import { shippedRulesPath } from "../src/rules.ts";
+import { hookPackage } from "./builders.ts";
 import { testAsync } from "./harness.ts";
 
 async function project(run: (requests: string[]) => Promise<void>) {
@@ -70,7 +71,7 @@ function cleanBatch() {
 }
 
 function hookProject() {
-  writeFileSync("package-lock.json", "{}");
+  hookPackage();
   const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.org", ...args], { stdio: "pipe" });
   git("commit", "-qm", "Add identity");
   git("branch", "base");
@@ -98,7 +99,6 @@ await testAsync("cmd-model: installed Cloud hooks run the local CLI only for the
     stubAdc();
     hookProject();
     writeFileSync("npx", "#!/bin/sh\necho called >> npx-calls\nexit 23\n", { mode: 0o755 });
-    mkdirSync("node_modules/.bin", { recursive: true });
     for (const hook of ["pre-commit", "pre-push"]) {
       const install = () => cli(["init", `--${hook}`, "--cloud-hook", "--json"]);
       assert.equal((await install()).code, 2);
@@ -158,7 +158,6 @@ await testAsync("cmd-model: manual Git aliases need an explicit model when a hoo
   await project(async () => {
     stubAdc();
     hookProject();
-    mkdirSync("node_modules/.bin", { recursive: true });
     writeFileSync("node_modules/.bin/jev-lint", "#!/bin/sh\nexit 2\n", { mode: 0o755 });
     writeFileSync(".jev-lint.yaml", `model: ${cloudModel}\nrules: { typescript/fn-name-promises: on, git/commit-message-describes-diff: on }\n`);
     for (const [hook, command] of [["pre-commit", "review --staged"], ["pre-push", "commits '@{upstream}..HEAD'"]]) {
@@ -269,7 +268,6 @@ await testAsync("cmd-model: checking out a Cloud hook cannot upgrade an ordinary
   await project(async () => {
     stubAdc();
     const git = hookProject();
-    mkdirSync("node_modules/.bin", { recursive: true });
     writeFileSync("node_modules/.bin/jev-lint", `#!/bin/sh\nexec "${process.execPath}" --experimental-strip-types hook.mjs "$@"\n`, { mode: 0o755 });
     writeFileSync(".jev-lint.yaml", `model: ${cloudModel}\nrules: { typescript/fn-name-promises: on, git/commit-message-describes-diff: on, git/diff-follows-instructions: on }\n`);
     for (const hook of ["pre-commit", "pre-push"]) {
@@ -300,7 +298,6 @@ await testAsync("cmd-model: ordinary Git hooks keep Cloud review opt-in even wit
     stubAdc();
     process.env.JEV_LINT_GOOGLE_ACCESS_TOKEN = randomUUID();
     const git = hookProject();
-    mkdirSync("node_modules/.bin", { recursive: true });
     writeFileSync("node_modules/.bin/jev-lint", "#!/bin/sh\nexit 2\n", { mode: 0o755 });
     writeFileSync("npx", `#!/bin/sh
 if [ -n "$JEV_LINT_GOOGLE_CLOUD_PROJECT$JEV_LINT_GOOGLE_ACCESS_TOKEN" ]; then echo inherited >> npx-cloud; fi
@@ -462,6 +459,35 @@ await testAsync("cmd-model: Google Cloud holds queued sends until a JSON-labeled
         assert.equal(sends, 1);
         assert.ok(queued.status === "rejected" && /403/.test(queued.reason.message));
       }
+    }
+  });
+});
+
+await testAsync("cmd-model: Google Cloud recognizes explicit Bearer refusals across challenges and parameter orders", async () => {
+  await project(async () => {
+    stubAdc();
+    for (const [challenge, refused] of [
+      ['Bearer realm="cloud", scope="predict", error="insufficient_scope"', true],
+      ['Basic realm="proxy", bEaReR scope="read,write", ERROR = invalid_token', true],
+      ['Bearer error_description="proxy, \\"denied\\"", error="invalid_token"', true],
+      ['Bearer realm="cloud", Basic realm="proxy", error="invalid_token"', false],
+      ['Bearer error_description="proxy, error=invalid_token, denied"', false],
+      ['Basic realm="proxy", error="insufficient_scope"', false],
+      ['Bearer error="invalid_request"', false],
+    ] as const) {
+      let sent = 0;
+      const session = requestSession(new Gemini({ cloudProject: "lint-project", model: "gemini-decision-2",
+        fetch: async () => {
+          if (++sent > 1) return cleanBatch();
+          return new Response(new ReadableStream({ start(controller) { controller.error(new Error("interrupted")); } }),
+            { status: 403, headers: { "www-authenticate": challenge } });
+        },
+      }));
+      const questions = { n: { type: "noul" as const, instructions: {}, criteria: { true: "yes", false: "no" } } };
+      await assert.rejects(session.askSplitting({}, questions), /403/);
+      if (refused) await assert.rejects(session.askSplitting({}, questions), /403/);
+      else assert.ok((await session.askSplitting({}, questions)).answers?.n);
+      assert.equal(sent, refused ? 1 : 2, challenge);
     }
   });
 });

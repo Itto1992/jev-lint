@@ -648,11 +648,12 @@ function add(file) {
   if (!fs.statSync(real).isFile()) throw new Error("Invalid CLI file");
   const bytes = fs.readFileSync(real);
   digest.update(JSON.stringify([file, real, bytes.length])).update(bytes);
+  return bytes;
 }
-function addTree(dir) {
+function addTree(dir, skip) {
   for (const file of fs.readdirSync(dir, { recursive: true }).sort()) {
     const name = path.join(dir, file);
-    if (fs.statSync(name).isFile()) add(name);
+    if (name !== skip && fs.statSync(name).isFile()) add(name);
   }
 }
 const locks = ["package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb"].filter(fs.existsSync);
@@ -660,13 +661,30 @@ if (!locks.length) throw new Error("Missing root lockfile");
 locks.forEach(add);
 add(cli);
 const pkg = "node_modules/jev-lint";
-if (fs.existsSync(pkg + "/dist")) addTree(pkg + "/dist");
-if (fs.existsSync(pkg + "/package.json")) {
-  add(pkg + "/package.json");
-  const resolve = require("node:module").createRequire(path.join(fs.realpathSync(pkg), "dist", "cli.js")).resolve;
-  for (const dependency of ["yaml", "@ast-grep/cli"]) {
-    addTree(path.dirname(resolve(dependency + "/package.json")));
-  }
+add(pkg + "/package.json");
+const entry = fs.realpathSync(pkg + "/dist/cli.js");
+if (!fs.statSync(entry).isFile()) throw new Error("Invalid CLI entry point");
+addTree(pkg + "/dist");
+const { createRequire } = require("node:module");
+const resolve = createRequire(entry).resolve;
+addTree(path.dirname(resolve("yaml/package.json")));
+const astGrep = path.dirname(resolve("@ast-grep/cli/package.json"));
+const launcher = path.join(astGrep, "ast-grep");
+fs.accessSync(launcher, fs.constants.X_OK);
+addTree(astGrep, launcher);
+if (add(launcher).subarray(0, 2).toString() === "#!") {
+  const resolver = createRequire(fs.realpathSync(launcher)).resolve("./postinstall");
+  const runtime = createRequire(resolver).resolve;
+  add(resolver);
+  add(runtime("detect-libc"));
+  addTree(path.dirname(runtime("detect-libc/package.json")));
+  const suffix = process.platform === "win32" ? "-msvc" : process.platform === "linux" ? "-gnu" : "";
+  const platform = "@ast-grep/cli-" + process.platform + "-" + process.arch + suffix;
+  const manifest = runtime(platform + "/package.json");
+  const binary = path.join(path.dirname(manifest), process.platform === "win32" ? "ast-grep.exe" : "ast-grep");
+  fs.accessSync(binary, fs.constants.X_OK);
+  add(manifest);
+  add(binary);
 }
 process.stdout.write(digest.digest("hex"));
 `;

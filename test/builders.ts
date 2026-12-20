@@ -125,6 +125,21 @@ export const manySubjects = (n: number, over: Partial<Subject> = {}): Subject[] 
     subjectOf({ line: i + 1, endLine: i + 1, text: `call${i}()`, ...over }),
   );
 
+export function hookPackage(root = ".") {
+  const pkg = join(root, "node_modules/jev-lint"), yaml = join(root, "node_modules/yaml");
+  const astGrep = join(pkg, "node_modules/@ast-grep/cli");
+  for (const dir of [join(root, "node_modules/.bin"), join(pkg, "dist"), join(yaml, "dist"), astGrep]) {
+    mkdirSync(dir, { recursive: true });
+  }
+  writeFileSync(join(root, "package-lock.json"), "{}");
+  writeFileSync(join(pkg, "package.json"), '{"name":"jev-lint","type":"module","bin":{"jev-lint":"dist/cli.js"}}');
+  writeFileSync(join(pkg, "dist/cli.js"), "#!/usr/bin/env node\n", { mode: 0o755 });
+  writeFileSync(join(yaml, "package.json"), '{"name":"yaml","main":"dist/index.js"}');
+  writeFileSync(join(yaml, "dist/index.js"), "first");
+  writeFileSync(join(astGrep, "package.json"), '{"name":"@ast-grep/cli"}');
+  writeFileSync(join(astGrep, "ast-grep"), "first", { mode: 0o755 });
+}
+
 export function tempRepo(steps: Array<{ message: string; files: Record<string, string> }>): string {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), "jev-commits-")));
   const git = (...args: string[]) =>
