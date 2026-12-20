@@ -193,19 +193,19 @@ await testAsync("jev: a broken response keeps the refusal status and cause with 
       return failed;
     } });
     await assert.rejects(client.ask({}, request),
-      (error: unknown) => error instanceof JevError && error.kind === "auth" && error.status === status
+      (error: unknown) => error instanceof JevError && error.kind === (status === 401 ? "auth" : "other") && error.status === status
         && error.cause === cause && !error.message.includes(cause.message) && !JSON.stringify(error).includes(cause.message));
     assert.equal(client.spent.retried, 0);
   }
 });
 
-await testAsync("jev: an unreadable 403 stops other requests only with a JSON API response", async () => {
+await testAsync("jev: a proxy's unreadable 403 leaves later requests available regardless of content type", async () => {
   for (const [status, type, refused] of [
     [403, undefined, false], [403, "text/plain", false], [403, "Text/HTML; charset=UTF-8", false],
-    [403, "Application/JSON; charset=utf-8", true], [401, "text/html", true],
+    [403, "Application/JSON; charset=utf-8", false], [401, "text/html", true],
   ] as const) {
     let sent = 0;
-    const session = requestSession(new Jev({ apiKey: randomUUID(), fetch: async () => {
+    const session = requestSession(new Jev({ apiKey: randomUUID(), baseUrl: "https://proxy.example.org", fetch: async () => {
       if (++sent > 1) return Response.json({ answers: { q: { type: "noul", noul: 0.5 } } });
       const failed = broken(status, new Error());
       if (type) failed.headers.set("content-type", type);
@@ -255,7 +255,7 @@ await testAsync("jev: a stalled response body is still subject to the request ti
       },
     }), { status: 403, headers: { "content-type": "application/json" } }) });
   await assert.rejects(client.ask({}, { q: { type: "noul", instructions: {}, criteria: { true: "yes", false: "no" } } }),
-    (error: unknown) => error instanceof JevError && error.kind === "auth" && error.status === 403);
+    (error: unknown) => error instanceof JevError && error.kind === "other" && error.status === 403);
   assert.ok(aborted);
 });
 

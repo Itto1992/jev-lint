@@ -4,7 +4,7 @@
 import { execFileSync } from "node:child_process";
 import { accessSync, constants, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import { CONFIG_NAMES, cloudGrant, customHookCommand, hookShim, initialConfig, initialHook, initialPushHook, isLegacyShim } from "../config.ts";
+import { CONFIG_NAMES, cloudCliIdentity, cloudGrant, customHookCommand, hookShim, initialConfig, initialHook, initialPushHook, isLegacyShim } from "../config.ts";
 import { API_KEY_VARS, fromEnv } from "../jev.ts";
 import { loadRules, shippedRulesPath } from "../rules.ts";
 import type { Options, Log } from "./args.ts";
@@ -256,7 +256,18 @@ function installHook(opts: Options, out: Log, log: Log, which: "pre-commit" | "p
     if (writeShim) mkdirSync(hooksDir, { recursive: true });
     if (opts.cloudHook || granted) {
       if (granted && !lstatSync(grant).isFile()) throw new Error(`expected a regular file at ${grant}`);
-      installHookFile(grant, opts.cloudHook ? generate(true) : null, 0o600, granted, log, pending);
+      let approval: string | null = null;
+      if (opts.cloudHook) {
+        try {
+          const identity = execFileSync(process.execPath, ["--input-type=commonjs", "-e", cloudCliIdentity],
+            { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+          approval = `${identity}\n${generate(true)}`;
+        } catch {
+          log("Verify the project dependencies and executable ./node_modules/.bin/jev-lint before using --cloud-hook.");
+          return 2;
+        }
+      }
+      installHookFile(grant, approval, 0o600, granted, log, pending);
     }
     if (writeBody) installHookFile(body, generate(opts.cloudHook), 0o755, bodyExists, log, writeShim ? pending : undefined);
     if (writeShim) installHookFile(shimPath, shim, 0o755, false, log);

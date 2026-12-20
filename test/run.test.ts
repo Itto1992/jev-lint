@@ -913,6 +913,32 @@ await testAsync("run: a refused explanation cannot turn an unsupported change in
   } finally { rmSync(cwd, { recursive: true, force: true }); }
 });
 
+await testAsync("run: a request-local proxy failure leaves later directive attribution available", async () => {
+  const { run } = await import("../src/run.ts");
+  const cwd = changeFixture();
+  try {
+    let attributed = false;
+    const client = new Jev({ apiKey: randomUUID(), baseUrl: "https://proxy.example.org", fetch: async (_, init) => {
+      const questions: Record<string, Question> = JSON.parse(String(init?.body)).questions;
+      if (Object.values(questions).some(q => "message" in q.instructions)) {
+        return new Response(new ReadableStream({ start(controller) { controller.error(new Error("interrupted")); } }),
+          { status: 403, headers: { "content-type": "application/json" } });
+      }
+      const answers = Object.fromEntries(Object.entries(questions).map(([id, q]) => {
+        const directive = isDirectiveQuestion(q);
+        if (directive) attributed = true;
+        return [id, { type: "noul", noul: directive ? 0.1 : 0.9 }];
+      }));
+      return Response.json({ answers });
+    } });
+    const result = await run({ cwd, client, rules: [changeRule(), commitRule()], paths: [], commits: { range: "HEAD" }, cachePath: null });
+    assert.ok(attributed);
+    assert.equal(result.stats.missing, 1);
+    assert.equal(result.stats.reported, 0);
+    assert.ok(result.errors?.some(e => /403/.test(e.error)));
+  } finally { rmSync(cwd, { recursive: true, force: true }); }
+});
+
 await testAsync("run: a refusal still lets an empty instruction list retract a change finding", async () => {
   const { run } = await import("../src/run.ts");
   const cwd = tempRepo([{ message: "Add a module", files: { "AGENTS.md": "# Rules\n", "a.ts": "export const a = 1;\n" } }]);
