@@ -1345,8 +1345,12 @@ gate. An incomplete attribution follow-up keeps the original finding and
 reports an error; only a complete set of usable negative answers can retract it.
 
 For Google Cloud, the cache retains each answered instruction, even when
-a later request fails. Concurrent checks of the same change and instructions
-combine their answers. A forced refresh starts a new set of answers.
+a later request fails. Concurrent checks of the same change with the same
+whole-change score combine their instruction answers. If two initial
+checks return different whole-change scores, each stays paired with its
+own evidence. The cache keeps the pair that confirms a finding at the
+highest cutoff, using the higher whole-change score to break ties.
+A forced refresh starts a new set of answers.
 If two forced checks read the same cache state, the one that started
 its refresh later takes precedence, even if it finishes first. Each
 refresh keeps its own instructions. A unique ID breaks start-time ties.

@@ -102,6 +102,29 @@ test("cache: adding scores to a loaded verdict cannot displace a newer verdict",
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+test("cache: compaction keeps overlapping evidence for each distinct cold verdict", () => {
+  for (const [a, b, c] of ["abc", "acb", "bac", "bca", "cab", "cba"]) {
+    const dir = mkdtempSync(join(tmpdir(), "jev-cold-"));
+    try {
+      const load = () => Ledger.load(dir, CACHE_SCHEMA, readCacheEntry);
+      writeVersion(dir, a!, "2026-10-01T00:00:01Z", 0.9, 0, [0.9, null]);
+      writeVersion(dir, b!, "2026-10-01T00:00:02Z", 0.8, 0, [0.1, 0.8]);
+      const partial = load();
+      writeVersion(dir, c!, "2026-10-01T00:00:03Z", 0.9, 0, [0.1, 0.1]);
+      const check = () => {
+        const cache = Cache.load(dir);
+        assert.equal(cache.get("item", "noul")?.value, 0.8);
+        assert.deepEqual(cache.getAttribution("item", "context", 2), [0.1, 0.8]);
+      };
+      check();
+      partial.compact();
+      check();
+      load().compact();
+      check();
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  }
+});
+
 test("cache: malformed ordering metadata cannot invalidate the verdict during compaction", () => {
   const dir = mkdtempSync(join(tmpdir(), "jev-order-invalid-"));
   try {

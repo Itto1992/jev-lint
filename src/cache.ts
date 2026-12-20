@@ -185,6 +185,14 @@ function withOrder(row: Resolved<CacheEntry>): Resolved<CacheEntry> {
   return { ...verdictOrder, value: entry };
 }
 
+function confirmedThrough(entry: CacheEntry): number {
+  let highest = -1;
+  for (const score of entry.attribution?.values ?? []) {
+    if (score !== null) highest = Math.max(highest, score);
+  }
+  return Math.min(entry.value, highest);
+}
+
 readCacheEntry.merge = (latest: Resolved<CacheEntry>, earlier?: Resolved<CacheEntry>): Resolved<CacheEntry> => {
   const a = withOrder(latest);
   if (!earlier) return a;
@@ -194,6 +202,31 @@ readCacheEntry.merge = (latest: Resolved<CacheEntry>, earlier?: Resolved<CacheEn
   const left = typeof a.value.instructionRefresh === "string" ? a.value.instructionRefresh : "";
   const right = typeof b.value.instructionRefresh === "string" ? b.value.instructionRefresh : "";
   if (left !== right) return left > right ? a : b;
+  if (a.value.instructionGeneration === 0 && b.value.instructionGeneration === 0) return mergeColdVerdicts(a, b);
+  return mergeAnswers(a, b);
+};
+
+function mergeColdVerdicts(a: Resolved<CacheEntry>, b: Resolved<CacheEntry>): Resolved<CacheEntry> {
+  const byScore = new Map<number, Resolved<CacheEntry>>();
+  for (const row of [a, b]) {
+    const { otherColdVerdicts, ...primary } = row.value;
+    const alternatives = Array.isArray(otherColdVerdicts) ? otherColdVerdicts : [];
+    for (const candidate of [primary, ...alternatives]) {
+      if (!readCacheEntry(candidate) || candidate.kind !== primary.kind) continue;
+      const { value, confidence, kind, verdictOrder, attribution } = candidate;
+      const next = withOrder({ ...row, value: { ...primary, value, confidence, kind, verdictOrder, attribution } });
+      const prior = byScore.get(value);
+      byScore.set(value, prior ? mergeAnswers(next, prior) : next);
+    }
+  }
+  const [winner, ...rest] = [...byScore.values()].sort((x, y) =>
+    confirmedThrough(y.value) - confirmedThrough(x.value) || y.value.value - x.value.value);
+  if (rest.length) winner.value.otherColdVerdicts = rest.map(({ value: { value, confidence, kind, verdictOrder, attribution } }) =>
+    ({ value, confidence, kind, verdictOrder, attribution }));
+  return winner;
+}
+
+function mergeAnswers(a: Resolved<CacheEntry>, b: Resolved<CacheEntry>): Resolved<CacheEntry> {
   const [winner, other] = compareOrder(a, b) >= 0 ? [a, b] : [b, a];
   const base = winner.value.attribution, previous = other.value.attribution;
   if (!previous) return winner;
@@ -207,7 +240,7 @@ readCacheEntry.merge = (latest: Resolved<CacheEntry>, earlier?: Resolved<CacheEn
     }
   }
   return { ...winner, value: { ...winner.value, attribution: { digest: base.digest, values, orders } } };
-};
+}
 
 /**
  * The verdict cache over a {@link Ledger} directory. Since 0.10 the cache is a
@@ -290,6 +323,7 @@ export class Cache {
       at,
     };
     delete entry.verdictOrder;
+    delete entry.otherColdVerdicts;
     const previous = this.entries.get(key);
     if (previous?.attribution || previous?.instructionGeneration !== undefined) {
       entry.instructionGeneration = generation(previous) + 1;
