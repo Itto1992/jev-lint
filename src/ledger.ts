@@ -15,8 +15,9 @@
  *   - **Self-contained entries, one per line, sorted by key.** No aggregate
  *     (counts, coverage, a digest of everything) is stored: those are derived
  *     on every read, and a stored one would be the line every branch edits.
- *   - **The latest answer of a key wins**, by its `at` time, so the union of
- *     two branches resolves without asking which branch was merged first.
+ *   - **The latest answer of a key wins** by its `at` time. A reader can
+ *     reconcile partial evidence, so an unanswered instruction in one
+ *     branch does not erase a confirmation on another.
  *
  * Files accumulate; `compact` folds the ones it read into one file, keeping
  * the latest entry of each key (and, given the live keys, only those). It
@@ -49,6 +50,7 @@ export function ledgerFileName(at: Date = new Date()): string {
 }
 
 interface Resolved<V> { at: string; value: V; file: string }
+type LedgerReader<V> = ((raw: unknown) => V | null) & { merge?: (latest: V, earlier: V) => V };
 
 export class Ledger<V> {
   readonly dir: string;
@@ -59,12 +61,17 @@ export class Ledger<V> {
   private readonly missingDuringLoad: string[] = [];
   private readonly resolved = new Map<string, Resolved<V>>();
   private readonly pending = new Map<string, LedgerEntry<V>>();
+  private readonly merge?: LedgerReader<V>["merge"];
 
-  private constructor(dir: string, namespace: string) { this.dir = dir; this.namespace = namespace; }
+  private constructor(dir: string, namespace: string, merge?: LedgerReader<V>["merge"]) {
+    this.merge = merge;
+    this.dir = dir;
+    this.namespace = namespace;
+  }
 
   /** `read` validates one stored value; null makes the entry a miss. */
-  static load<V>(dir: string, namespace: string, read: (raw: unknown) => V | null): Ledger<V> {
-    const ledger = new Ledger<V>(dir, namespace);
+  static load<V>(dir: string, namespace: string, read: LedgerReader<V>): Ledger<V> {
+    const ledger = new Ledger<V>(dir, namespace, read.merge);
     let names: string[];
     try { names = readdirSync(dir).filter((n) => n.endsWith(".jsonl")).sort(); }
     catch (err) {
@@ -109,7 +116,11 @@ export class Ledger<V> {
     // was, not by its text; on a tie the later file does, and files are read
     // in name order.
     const order = current ? Date.parse(next.at) - Date.parse(current.at) : 1;
-    if (order > 0 || (order === 0 && next.file >= current!.file)) this.resolved.set(key, next);
+    const newer = order > 0 || (order === 0 && next.file >= current!.file);
+    if (current && this.merge) {
+      const [latest, earlier] = newer ? [next, current] : [current, next];
+      this.resolved.set(key, { ...latest, value: this.merge(latest.value, earlier.value) });
+    } else if (newer) this.resolved.set(key, next);
   }
 
   /** The winning entry of a key: a pending answer wins only when it is not older than the stored one. */

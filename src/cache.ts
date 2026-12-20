@@ -141,9 +141,26 @@ export function verdictKey(
     .slice(0, 24);
 }
 
-export const readCacheEntry = (raw: unknown): CacheEntry | null => {
+export function readCacheEntry(raw: unknown): CacheEntry | null {
   const e = raw as Partial<CacheEntry> | null;
   return e && typeof e === "object" && typeof e.value === "number" && Number.isFinite(e.value) && typeof e.kind === "string" ? (e as CacheEntry) : null;
+}
+
+function generation(entry: CacheEntry): number {
+  const n = entry.instructionGeneration;
+  return typeof n === "number" && Number.isSafeInteger(n) && n > 0 ? n : 0;
+}
+
+readCacheEntry.merge = (latest: CacheEntry, earlier: CacheEntry): CacheEntry => {
+  const refresh = generation(latest) - generation(earlier);
+  if (refresh !== 0) return refresh > 0 ? latest : earlier;
+  const fresh = latest.attribution, old = earlier.attribution;
+  if (!old || !validInstructionScores(old.values) || typeof old.digest !== "string") return latest;
+  if (!fresh) return { ...latest, attribution: old };
+  if (fresh.digest !== old.digest || !validInstructionScores(fresh.values)
+      || fresh.values.length !== old.values.length || !fresh.values.includes(null)) return latest;
+  const values = fresh.values.map((v, i) => v ?? old.values[i]!);
+  return { ...latest, attribution: { digest: fresh.digest, values } };
 };
 
 /**
@@ -181,7 +198,10 @@ export class Cache {
         return cache;
       }
     } catch { /* missing: an empty ledger */ }
-    const ledger = Ledger.load(path, CACHE_SCHEMA, readCacheEntry);
+    let ledger = Ledger.load(path, CACHE_SCHEMA, readCacheEntry);
+    for (let attempt = 1; attempt < 3 && ledger.changedDuringLoad; attempt++) {
+      ledger = Ledger.load(path, CACHE_SCHEMA, readCacheEntry);
+    }
     cache.ledger = ledger;
     for (const e of ledger.entries()) cache.entries.set(e.key, e.value);
     if (ledger.loadErrors.length) cache.loadError = ledger.loadErrors.slice(0, 3).join("; ");
@@ -215,6 +235,14 @@ export class Cache {
       ...provenance,
       at,
     };
+    const previous = this.entries.get(key);
+    if (previous?.attribution || previous?.instructionGeneration !== undefined) {
+      entry.instructionGeneration = generation(previous) + 1;
+    }
+    this.stage(key, entry);
+  }
+
+  private stage(key: string, entry: CacheEntry): void {
     this.entries.set(key, entry);
     this.pending.set(key, entry);
     this.writes += 1;
@@ -231,7 +259,7 @@ export class Cache {
     if (!entry) return;
     const attribution = { digest, values };
     if (this.pending.get(key) === entry) entry.attribution = attribution;
-    else this.set(key, entry, { ...entry, attribution });
+    else this.stage(key, { ...entry, attribution, at: new Date().toISOString() });
   }
 
   private readonly pending = new Map<string, CacheEntry>();

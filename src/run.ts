@@ -591,6 +591,7 @@ export async function run({
               ? s.key!
               : verdictKey(s.rule, batch.arm, s.text, effectiveAxis(s), s.promoted ? (s.matchText ?? null) : null, contextKey(s, batch.arm, evidence(s)), s.captured);
           cache.set(storeKey, answer, {
+            ...(cloud && s.rule.subject === "change" && { instructionGeneration: 0 }),
             rule: s.rule.id,
             draft: ruleTextHash(s.rule),
             arm: batch.arm,

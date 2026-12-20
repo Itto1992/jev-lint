@@ -1160,6 +1160,38 @@ await testAsync("run: Cloud replay rechecks every repeated change under the inst
   }
 });
 
+await testAsync("run: a late instruction answer cannot undo a forced Cloud check", async () => {
+  const { run } = await import("../src/run.ts");
+  const cwd = changeFixture();
+  try {
+    const client = fakeClient(q => q.instruction ? 0.1 : 0.6);
+    client.model = "google-cloud:gemini-decision-2@lint-project";
+    const rule = changeRule({ severity: "error", at: 0.8 });
+    const opts = { cwd, client, rules: [rule], paths: [], commits: { range: "HEAD" }, cachePath: join(cwd, "cache") };
+    assert.equal((await run(opts)).stats.reported, 0);
+    let release!: () => void, waiting!: () => void;
+    const dispatched = new Promise<void>(resolve => { waiting = resolve; });
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    const late = fakeClient(() => 0.9);
+    late.model = client.model;
+    const ask = late.askSplitting;
+    late.askSplitting = async (...args) => { waiting(); await pending; return ask(...args); };
+    const cutoffs = { [rule.id]: 0.5 };
+    const prior = run({ ...opts, client: late, cutoffs });
+    await Promise.race([dispatched, prior.then(() => assert.fail("missing instruction request"))]);
+    try {
+      assert.equal((await run({ ...opts, cutoffs, force: true })).stats.reported, 0);
+    } finally { release(); }
+    assert.equal((await prior).stats.reported, 1);
+    const count = client.asked.length;
+    const warm = await run({ ...opts, cutoffs });
+    assert.equal(warm.stats.reported, 0);
+    assert.equal(warm.stats.missing, 0);
+    assert.equal(client.asked.length, count);
+    assert.equal(warm.cachedCount, 1);
+  } finally { rmSync(cwd, { recursive: true, force: true }); }
+});
+
 await testAsync("run: Cloud replays complete instruction evidence at a new threshold without another request", async () => {
   const { run } = await import("../src/run.ts");
   const cwd = changeFixture();
