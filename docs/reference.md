@@ -390,10 +390,13 @@ repository can enable the pre-commit and pre-push hooks independently.
 ./node_modules/.bin/jev-lint init --pre-push --cloud-hook
 ```
 
-The [hooks](use-hooks.md) run the local CLI when
+The [hooks](use-hooks.md) require the local CLI at installation and
+check its fingerprint before each invocation when
 `JEV_LINT_GOOGLE_CLOUD_PROJECT` is set. They skip a known non-Cloud model.
-A missing local CLI or a configuration error that prevents determining
-the model stops the Git operation with exit code 2.
+A missing or changed CLI, a changed dependency lockfile or a configuration
+error that prevents determining the model stops Git with exit code 2.
+After verifying an update, renew approval with the same `init` command
+and `--force`.
 
 For local use, sign in with the Google Cloud CLI to set up Application
 Default Credentials (ADC). Grant the user `serviceusage.services.use` on

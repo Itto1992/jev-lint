@@ -247,8 +247,21 @@ class SplitRefusal extends JevError {
   }
 }
 
+const sessions = new WeakMap<AbortSignal, { refusal: AbortController; pending: Set<Promise<void>> }>();
+
+function holdDispatch(pending: Set<Promise<void>>) {
+  let resume!: () => void;
+  const check = new Promise<void>(resolve => { resume = resolve; });
+  pending.add(check);
+  return () => {
+    pending.delete(check);
+    resume();
+  };
+}
+
 export function requestSession(client: AskClient) {
   const refusal = new AbortController();
+  sessions.set(refusal.signal, { refusal, pending: new Set() });
   return {
     get refused() { return refusal.signal.aborted; },
     async askSplitting(state: unknown, questions: Record<string, Question>): Promise<SystemOneResponse & { refusal?: JevError }> {
@@ -354,18 +367,18 @@ export class Jev implements AskClient {
    * (402) -- and it is the same answer for every batch and every pass, so the
    * runner stops on the first one rather than collecting it 69 times.
    *
-   * A proxy can refuse a single request with an HTML 403. When the body
-   * cannot be read, only a JSON response identifies an API refusal.
+   * A proxy can refuse a single request with an HTML 403, even under
+   * a JSON content type.
    */
-  static classify(status: number, body: string | undefined, headers?: Headers): JevErrorKind {
-    if (status === 400 && body?.includes("max_tokens_exceeded")) return "too_big";
-    if (status === 403) {
-      const type = headers?.get("content-type")?.split(";")[0].trim().toLowerCase();
-      if (body === undefined) return type === "application/json" ? "auth" : "other";
-      if (isHtml(body) || type === "text/html") return "other";
-    }
+  static classify(status: number, body: string, headers?: Headers): JevErrorKind {
+    if (status === 400 && body.includes("max_tokens_exceeded")) return "too_big";
+    if (status === 403 && (isHtml(body) || headers?.get("content-type")?.split(";")[0].trim().toLowerCase() === "text/html")) return "other";
     if (status === 401 || status === 402 || status === 403) return "auth";
     return "other";
+  }
+
+  protected unreadableResponseKind(response: Response): JevErrorKind {
+    return response.status === 403 ? "other" : Jev.classify(response.status, "", response.headers);
   }
 
   get spent(): Spend {
@@ -416,6 +429,7 @@ export class Jev implements AskClient {
     // in 20 ms upstream and means nothing about the request, so it is
     // counted, waited out at a lower rate, and sent again.
     const signal = untilRefused ? AbortSignal.any([this.control.signal, untilRefused]) : this.control.signal;
+    const session = untilRefused && sessions.get(untilRefused);
     let attempt = 0;
     let limited = 0;
     const retry = async (error: JevError, retryAfter: string | null = null) => {
@@ -444,10 +458,13 @@ export class Jev implements AskClient {
         if (this.reserveSlot) slot = await this.reserveSlot(signal);
         const reservation = await this.control.reserve(estimated, this.estimateUsd(estimated), signal);
         release = reservation.release;
-        while (slot) {
-          const delay = slot.delay();
-          if (delay <= 0) break;
-          await this.waitForRequest(delay, signal);
+        for (;;) {
+          if (session?.pending.size) await abortable(Promise.all(session.pending), signal);
+          else {
+            const delay = slot?.delay() ?? 0;
+            if (delay <= 0) break;
+            await this.waitForRequest(delay, signal);
+          }
           await reservation.revalidate();
         }
         reservation.commit();
@@ -460,6 +477,7 @@ export class Jev implements AskClient {
       const started = Date.now();
       const ac = new AbortController();
       const timer = setTimeout(() => ac.abort(), this.timeoutMs);
+      const transportSignal = AbortSignal.any([ac.signal, this.control.signal]);
       let res;
       try {
         slot?.dispatch();
@@ -470,7 +488,7 @@ export class Jev implements AskClient {
             "content-type": "application/json",
           },
           body,
-          signal: AbortSignal.any([ac.signal, this.control.signal]),
+          signal: transportSignal,
         });
       } catch (err: unknown) {
         clearTimeout(timer);
@@ -478,20 +496,25 @@ export class Jev implements AskClient {
         await retry(err instanceof JevError ? err : new JevError(`network: ${String(err).slice(0, 200)}`, { kind: "transient" }));
         continue;
       }
+      const resume = session && res.status === 403 ? holdDispatch(session.pending) : undefined;
       let text = "";
       let readError: JevError | undefined;
       try {
-        text = await res.text();
+        const body = res.status === 403 && res.body
+          ? new Response(res.body.pipeThrough(new TransformStream(), { signal: transportSignal }))
+          : res;
+        text = await body.text();
       } catch (cause) {
         signal.throwIfAborted();
         const timedOut = res.ok && ac.signal.aborted;
         readError = new JevError(`HTTP ${res.status}: ${timedOut ? "response body timed out" : "could not read response body"}`, {
           cause,
           status: res.status,
-          kind: Jev.classify(res.status, undefined, res.headers),
+          kind: this.unreadableResponseKind(res),
         });
       } finally {
         clearTimeout(timer);
+        resume?.();
       }
       if (res.ok && !readError) {
         const parsed = JSON.parse(text);
@@ -512,11 +535,12 @@ export class Jev implements AskClient {
         return parsed;
       }
 
-      const kind = Jev.classify(res.status, text, res.headers);
+      const kind = readError?.kind ?? Jev.classify(res.status, text, res.headers);
       const proxied = res.status === 403 && kind === "other" ? " (an HTML page, not from the API: a proxy or firewall refused this request by its content)" : "";
       const failure = readError ?? new JevError(`HTTP ${res.status}${proxied}: ${this.httpErrorDetail(res.status, text, kind)}`, {
         status: res.status, kind,
       });
+      if (resume && kind === "auth") session?.refusal.abort(failure);
       if (res.status === 429) {
         this.pacer.throttled();
         this.rateLimited += 1;

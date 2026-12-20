@@ -30,8 +30,9 @@ the token scoped to the review step.
 Each command installs a tracked hook at `.jev-lint/hooks/<name>` and
 creates a missing shim at `<git hooks dir>/<name>`.
 Run `init` with `--cloud-hook` for each
-hook in each worktree that should use Cloud. The installer saves the
-approved script at `git rev-parse --git-path jev-lint-cloud-<name>`.
+hook in each worktree that should use Cloud. Install the pinned dependencies
+first. The installer records the approved script and a fingerprint of
+the local CLI at `git rev-parse --git-path jev-lint-cloud-<name>`.
 The shim runs the approved local copy with Cloud access only while the
 tracked hook matches it byte for byte. A generated Cloud hook skips review
 if the approval is absent or the script has changed, even when an API key
@@ -39,6 +40,14 @@ is available. This keeps the diff with the selected provider. Check local
 edits before regenerating and approving the script with
 `init --pre-commit --cloud-hook --force` or its `--pre-push` equivalent.
 An ordinary hook in its place runs in API key mode.
+
+Before each Cloud command the hook checks the executable and its resolved
+path, the installed `jev-lint` package manifest and `dist` files, and the
+checkout's package manager lockfiles. A missing or changed installation
+stops Git with exit code 2. After a dependency update, verify the new
+installation and repeat `init` with `--cloud-hook --force` for each
+approved hook. Use a trusted checkout, Node runtime and tools on `PATH`.
+Stop hooks before replacing dependencies.
 
 Repositories sharing a hooks directory and linked worktrees keep separate
 permissions. To remove approval for future runs of one hook, run the
@@ -134,9 +143,9 @@ the same hook. The line runs the review in a subshell and propagates
 failures to Git even if the hook has more commands afterwards. A clean
 or skipped review lets those commands continue. The same line works
 across checkouts. It runs the locally approved Cloud script when the
-tracked body matches and skips a changed body while approval is present.
-In a checkout without approval it clears Cloud settings and runs the
-tracked hook in API key mode. A generated Cloud hook then skips review.
+tracked body matches. Otherwise it clears Cloud settings and runs the
+tracked hook in API key mode. A restored ordinary hook still reviews
+the change, and a generated Cloud hook skips review.
 
 Committing `.jev-lint/hooks/` means every clone gets the hook back the
 moment someone there runs `jev-lint init --pre-commit` again -- no shared
@@ -247,7 +256,7 @@ running `init`, is a hook the team removes.
 ## When it blocks
 
 The hooks stop on configuration errors (exit 2). Cloud hooks also require
-the local CLI when a project is set. For findings, the hooks use
+the approved local CLI when a project is set. For findings, the hooks use
 `--fail-on error`. All shipped rules start below that severity.
 
 To make a rule blocking, give it `error` in `.jev-lint.yaml` — after it has

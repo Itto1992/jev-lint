@@ -568,7 +568,10 @@ export function cloudGrant(hook: string): string {
 }
 
 const findGrant = `grant=$(git rev-parse --git-path "${cloudGrant('${hook##*/}')}" 2>/dev/null) || grant=`;
-const requireStableHook = 'if [ -n "$grant" ] && [ -e "$grant.lock" ]; then echo "jev-lint: hook update in progress or interrupted ($grant.lock)" >&2; exit 2; fi';
+const requireStableHook = [
+  'if [ -n "$grant" ] && [ -e "$grant.lock" ]; then echo "jev-lint: hook update in progress or interrupted ($grant.lock)" >&2; exit 2; fi;',
+  'if [ -d "${hook%/*}/.${hook##*/}.lock" ]; then echo "jev-lint: hook repair in progress or interrupted ($hook)" >&2; exit 2; fi',
+].join(" ");
 const hasUpstream = "git rev-parse --abbrev-ref '@{upstream}' >/dev/null 2>&1";
 const trackHook = [
   'active=; script="$hook"; permission="$grant";',
@@ -584,7 +587,7 @@ const trackHook = [
 ].join(" ");
 
 const runApiKeyHook = [
-  'unset JEV_LINT_CLOUD_HOOK;',
+  'unset JEV_LINT_CLOUD_HOOK JEV_LINT_APPROVED_CLI;',
   apiKeyHookEnvironment.replaceAll("\n", "; ") + ";",
   '"$script" "$@" || exit $?;',
   'if [ -z "$active" ]; then',
@@ -596,22 +599,22 @@ const runApiKeyHook = [
 ].join(" ");
 
 const runApprovedHook = [
-  `if [ "\${hook##*/}" = pre-push ] && [ -f "$grant" ] && ! ${hasUpstream} && cmp -s "$grant" "$hook"; then exit 0; fi;`,
+  `if [ "\${hook##*/}" = pre-push ] && [ -f "$grant" ] && ! ${hasUpstream} && tail -n +2 "$grant" | cmp -s - "$hook"; then exit 0; fi;`,
   trackHook + ";",
   'if [ -f "$permission" ]; then',
-  'approved=$(cat "$permission" && printf .) || exit 2;',
-  'if printf %s "${approved%.}" | cmp -s - "$script"; then',
+  '{ IFS= read -r identity || identity=; approved=$(cat && printf .); } < "$permission" || exit 2;',
+  'if [ -n "$identity" ] && printf %s "${approved%.}" | cmp -s - "$script"; then',
   requireStableHook + ";",
   'if [ "$active" != "$grant.run.$$" ]; then [ -n "$JEV_LINT_GOOGLE_CLOUD_PROJECT" ] || exit 0;',
   'echo "jev-lint: cannot register an active Cloud review ($grant)" >&2; exit 2; fi;',
   '[ -f "$grant" ] || exit 0;',
   'unset JEV_LINT_API_KEY_HOOK;',
-  'JEV_LINT_CLOUD_HOOK=1 sh -c "${approved%.}" "$hook" "$@"; exit $?; fi; fi;',
+  'JEV_LINT_CLOUD_HOOK=1 JEV_LINT_APPROVED_CLI="$identity" sh -c "${approved%.}" "$hook" "$@"; exit $?; fi; fi;',
   requireStableHook,
 ].join(" ");
 
 export function customHookCommand(name: string): string {
-  const run = `${runApprovedHook}; if [ ! -f "$permission" ]; then ${runApiKeyHook}; fi`;
+  const run = `${runApprovedHook}; ${runApiKeyHook}`;
   return `(root=$(git rev-parse --show-toplevel) || exit 0; hook="$root/.jev-lint/hooks/${name}"; ${findGrant}; ${requireStableHook}; [ -x "$hook" ] || exit 0; ${run}) || exit $?`;
 }
 
@@ -635,6 +638,31 @@ ${runApiKeyHook}
 `;
 }
 
+export const cloudCliIdentity = `
+const fs = require("node:fs"), path = require("node:path");
+const digest = require("node:crypto").createHash("sha256");
+const cli = "node_modules/.bin/jev-lint";
+fs.accessSync(cli, fs.constants.X_OK);
+function add(file) {
+  const real = fs.realpathSync(file);
+  if (!fs.statSync(real).isFile()) throw new Error("Invalid CLI file");
+  const bytes = fs.readFileSync(real);
+  digest.update(JSON.stringify([file, real, bytes.length])).update(bytes);
+}
+add(cli);
+for (const name of ["package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb", "node_modules/jev-lint/package.json"]) {
+  if (fs.existsSync(name)) add(name);
+}
+const dist = "node_modules/jev-lint/dist";
+if (fs.existsSync(dist)) {
+  for (const file of fs.readdirSync(dist, {recursive:true}).sort()) {
+    const name = path.join(dist, file);
+    if (fs.statSync(name).isFile()) add(name);
+  }
+}
+process.stdout.write(digest.digest("hex"));
+`;
+
 function hookCommands(review: string, cloud: boolean) {
   const cli = cloud ? "./node_modules/.bin/jev-lint" : "npx -y jev-lint";
   const setup = cloud ? `if [ "$JEV_LINT_CLOUD_HOOK" != 1 ]; then
@@ -645,15 +673,18 @@ if [ -z "$JEV_LINT_GOOGLE_CLOUD_PROJECT" ]; then
   echo "jev-lint: no Google Cloud project set, skipping the ${review}" >&2
   exit 0
 fi
-if [ ! -x "${cli}" ]; then
-  echo "jev-lint: install the project's dependencies to run ${cli}" >&2
-  exit 2
-fi` : `if [ -z "$TYPESAFE_API_KEY" ] && [ -z "$TYPESAFEAI_API_KEY" ] && [ -z "$OPENROUTER_API_KEY" ] && [ -z "$GEMINI_API_KEY" ]; then
+review_with_cloud() {
+  if ! current=$(node --input-type=commonjs -e '${cloudCliIdentity}' 2>/dev/null) || [ -z "$current" ] || [ "$current" != "$JEV_LINT_APPROVED_CLI" ]; then
+    echo "jev-lint: verify the local CLI and repeat init with --cloud-hook --force" >&2
+    exit 2
+  fi
+  ${cli} "$@"
+}` : `if [ -z "$TYPESAFE_API_KEY" ] && [ -z "$TYPESAFEAI_API_KEY" ] && [ -z "$OPENROUTER_API_KEY" ] && [ -z "$GEMINI_API_KEY" ]; then
   echo "jev-lint: no API key in the environment, skipping the ${review}" >&2
   exit 0
 fi
 ${apiKeyHookEnvironment}`;
-  const run = (args: string) => `${cli} ${args} --fail-on error${cloud ? " --cloud-hook" : ""}`;
+  const run = (args: string) => `${cloud ? "review_with_cloud" : cli} ${args} --fail-on error${cloud ? " --cloud-hook" : ""}`;
   return { setup, run };
 }
 

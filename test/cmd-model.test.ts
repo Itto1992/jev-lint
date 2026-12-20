@@ -99,7 +99,8 @@ await testAsync("cmd-model: installed Cloud hooks run the local CLI only for the
     writeFileSync("npx", "#!/bin/sh\necho called >> npx-calls\nexit 23\n", { mode: 0o755 });
     mkdirSync("node_modules/.bin", { recursive: true });
     for (const hook of ["pre-commit", "pre-push"]) {
-      assert.equal((await cli(["init", `--${hook}`, "--cloud-hook", "--json"])).code, 0);
+      const install = () => cli(["init", `--${hook}`, "--cloud-hook", "--json"]);
+      assert.equal((await install()).code, 2);
       const run = (model: string, project = "lint-project", expected = 0) => {
         writeFileSync("sent", "");
         writeFileSync(".jev-lint.yaml", `model: ${model}\napiKeyEnv: JEV_TEST_GOOGLE_KEY\nrules: { typescript/fn-name-promises: on, git/commit-message-describes-diff: on, git/diff-follows-instructions: on }\n`);
@@ -109,10 +110,14 @@ await testAsync("cmd-model: installed Cloud hooks run the local CLI only for the
         assert.equal(result.status, expected, result.stderr);
         return readFileSync("sent", "utf8");
       };
+      const executable = "node_modules/.bin/jev-lint";
+      const body = `#!/bin/sh\nexec "${process.execPath}" --experimental-strip-types hook.mjs "$@"\n`;
+      writeFileSync(executable, body, { mode: 0o755 });
+      assert.equal((await install()).code, 0);
+      rmSync(executable);
       assert.equal(run(cloudModel, ""), "");
       assert.equal(run(cloudModel, "lint-project", 2), "");
-      const executable = "node_modules/.bin/jev-lint";
-      writeFileSync(executable, `#!/bin/sh\nexec "${process.execPath}" --experimental-strip-types hook.mjs "$@"\n`, { mode: 0o755 });
+      writeFileSync(executable, body, { mode: 0o755 });
       assert.equal(run("google:gemini-decision-2"), "");
       assert.match(run(cloudModel), /^(aiplatform\.googleapis\.com\n)+$/);
       rmSync(executable);
@@ -152,6 +157,8 @@ await testAsync("cmd-model: manual Git aliases need an explicit model when a hoo
   await project(async () => {
     stubAdc();
     hookProject();
+    mkdirSync("node_modules/.bin", { recursive: true });
+    writeFileSync("node_modules/.bin/jev-lint", "#!/bin/sh\nexit 2\n", { mode: 0o755 });
     writeFileSync(".jev-lint.yaml", `model: ${cloudModel}\nrules: { typescript/fn-name-promises: on, git/commit-message-describes-diff: on }\n`);
     for (const [hook, command] of [["pre-commit", "review --staged"], ["pre-push", "commits '@{upstream}..HEAD'"]]) {
       const alias = (flags = "") => {
@@ -292,6 +299,8 @@ await testAsync("cmd-model: ordinary Git hooks keep Cloud review opt-in even wit
     stubAdc();
     process.env.JEV_LINT_GOOGLE_ACCESS_TOKEN = randomUUID();
     const git = hookProject();
+    mkdirSync("node_modules/.bin", { recursive: true });
+    writeFileSync("node_modules/.bin/jev-lint", "#!/bin/sh\nexit 2\n", { mode: 0o755 });
     writeFileSync("npx", `#!/bin/sh
 if [ -n "$JEV_LINT_GOOGLE_CLOUD_PROJECT$JEV_LINT_GOOGLE_ACCESS_TOKEN" ]; then echo inherited >> npx-cloud; fi
 shift 2
@@ -411,30 +420,71 @@ await testAsync("cmd-model: Google Cloud uses local ADC only on cache misses and
   });
 });
 
-await testAsync("cmd-model: Google Cloud stops queued sends at JSON 403 headers without reading the body", async () => {
+await testAsync("cmd-model: Google Cloud holds queued sends until a JSON-labeled 403 is classified", async () => {
   await project(async () => {
     stubAdc();
-    let sends = 0, cancelled = false, started!: () => void, allow!: () => void;
-    const waiting = new Promise<void>(resolve => { started = resolve; });
-    const permission = new Promise<void>(resolve => { allow = resolve; });
-    const client = new Gemini({ cloudProject: "lint-project", model: "gemini-decision-2",
-      beforeSend: async ({ request }) => { if (request === 1) { started(); await permission; } },
+    for (const body of ["<html>proxy</html>", '{"error":"denied"}', null]) {
+      let sends = 0, early = false, read = false, started!: () => void, allow!: () => void;
+      const waiting = new Promise<void>(resolve => { started = resolve; });
+      const permission = new Promise<void>(resolve => { allow = resolve; });
+      const client = new Gemini({ cloudProject: "lint-project", model: "gemini-decision-2",
+        beforeSend: async ({ request }) => { if (request === 1) { started(); await permission; } },
+        fetch: async () => {
+          if (++sends > 1) {
+            early = !read;
+            return cleanBatch();
+          }
+          return new Response(new ReadableStream({
+            pull(controller) {
+              allow();
+              return new Promise<void>(resolve => setImmediate(() => {
+                read = true;
+                if (body === null) controller.error(new Error("broken response"));
+                else { controller.enqueue(new TextEncoder().encode(body)); controller.close(); }
+                resolve();
+              }));
+            },
+          }, { highWaterMark: 0 }), { status: 403, headers: { "content-type": "Application/JSON; charset=utf-8" } });
+        },
+      });
+      const session = requestSession(client);
+      const questions = { n: { type: "noul" as const, instructions: {}, criteria: { true: "yes", false: "no" } } };
+      const pending = session.askSplitting({}, questions);
+      await waiting;
+      const [queued, blocked] = await Promise.allSettled([pending, session.askSplitting({}, questions)]);
+      assert.ok(blocked.status === "rejected" && /403/.test(blocked.reason.message));
+      assert.equal(early, false);
+      if (body?.startsWith("<")) {
+        assert.equal(sends, 2);
+        assert.equal(queued.status, "fulfilled");
+      } else {
+        assert.equal(sends, 1);
+        assert.ok(queued.status === "rejected" && /403/.test(queued.reason.message));
+      }
+    }
+  });
+});
+
+await testAsync("cmd-model: Google Cloud limits a stalled JSON refusal even when the stream ignores cancellation", async () => {
+  await project(async () => {
+    stubAdc();
+    let sent = 0, cancelled = false;
+    const client = new Gemini({ cloudProject: "lint-project", model: "gemini-decision-2", timeoutMs: 150,
       fetch: async () => {
-        if (++sends > 1) return cleanBatch();
+        if (++sent > 1) return cleanBatch();
+        let timer: ReturnType<typeof setTimeout>;
         return new Response(new ReadableStream({
-          pull(controller) { allow(); setImmediate(() => controller.close()); },
-          cancel() { cancelled = true; },
-        }, { highWaterMark: 0 }), { status: 403, headers: { "content-type": "Application/JSON; charset=utf-8" } });
+          start(controller) { timer = setTimeout(() => controller.close(), 1200); },
+          cancel() { clearTimeout(timer); cancelled = true; },
+        }), { status: 403, headers: { "content-type": "application/json" } });
       },
     });
     const session = requestSession(client);
     const questions = { n: { type: "noul" as const, instructions: {}, criteria: { true: "yes", false: "no" } } };
-    const pending = session.askSplitting({}, questions);
-    await waiting;
-    const results = await Promise.allSettled([pending, session.askSplitting({}, questions)]);
-    assert.equal(sends, 1);
+    await assert.rejects(session.askSplitting({}, questions), /403/);
     assert.ok(cancelled);
-    for (const result of results) assert.ok(result.status === "rejected" && /403/.test(result.reason.message));
+    await assert.rejects(session.askSplitting({}, questions), /403/);
+    assert.equal(sent, 1);
   });
 });
 
@@ -442,10 +492,12 @@ await testAsync("cmd-model: Google Cloud continues after a proxy's HTML 403 but 
   await project(async () => {
     const token = stubAdc();
     writeFileSync("src/b.ts", "export function square(x: number) { return x * x; }\n");
-    for (const html of [true, false]) {
+    for (const html of [true, false]) for (const json of [false, true]) {
       let sent = 0;
       globalThis.fetch = async () => {
-        if (++sent === 1) return new Response(html ? `<html>${token}</html>` : JSON.stringify({ error: token }), { status: 403 });
+        if (++sent === 1) return new Response(html ? `<html>${token}</html>` : JSON.stringify({ error: token }), {
+          status: 403, headers: json ? { "content-type": "application/json" } : {},
+        });
         return cleanBatch();
       };
       const result = await cli([...cloudArgs, "--model", cloudModel, "--concurrency", "1", "--force"]);
