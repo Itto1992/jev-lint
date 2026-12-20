@@ -9,6 +9,15 @@ import type { Question } from "../src/types.ts";
 import { configurable } from "./builders.ts";
 import { test, testAsync } from "./harness.ts";
 
+await testAsync("jev: a Cloud model cannot send input through the direct Jev client", async () => {
+  let sent = 0;
+  for (const model of ["google-cloud:gemini-decision-2", "google-cloud:gemini-decision-2@docs-project"]) {
+    const client = new Jev({ model, apiKey: randomUUID(), fetch: async () => { sent++; return Response.json({}); } });
+    await assert.rejects(client.ask({}, { q: { type: "noul", instructions: {}, criteria: { true: "yes", false: "no" } } }), /Google Cloud/);
+  }
+  assert.equal(sent, 0);
+});
+
 await testAsync("jev: the stable default and explicit overrides reach the transport unchanged", async () => {
   const previous = process.env.JEV_LINT_MODEL;
   const sent: string[] = [];

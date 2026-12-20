@@ -15,8 +15,8 @@
  * at once, instead of once per rule per file.
  */
 import { isAbsolute, join } from "node:path";
-import { Jev, JevError, mapLimit, requestSession, DEFAULT_CONCURRENCY, type AskClient } from "./jev.ts";
-import { createModelClient, isGoogleSelection, modelCachePath, modelRules } from "./model.ts";
+import { JevError, mapLimit, requestSession, DEFAULT_CONCURRENCY, type AskClient } from "./jev.ts";
+import { createLibraryClient, createModelClient, isGoogleSelection, modelCachePath, modelRules } from "./model.ts";
 import { resolveModel } from "./config.ts";
 import { isCloudModel } from "./google-cloud.ts";
 import { runAstGrep, buildSymbols, astGrepRuleId, ruleLanguages } from "./scan.ts";
@@ -509,7 +509,7 @@ export async function run({
     };
   }
 
-  const jev: AskClient = client ?? new Jev({ apiKey, model, ...requestControls });
+  const jev: AskClient = client ?? createLibraryClient({ apiKey, model, ...requestControls });
   const requests = requestSession(jev);
   const errors: RunError[] = [];
   let refusalReported = false;

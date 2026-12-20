@@ -17,6 +17,14 @@ function clientOf(choice: RelationChoice | null = "contradicts", beforeSend?: ()
   return { client, bodies };
 }
 
+await testAsync("relations: invalid Cloud routing fails before transmitting excerpts", async () => {
+  let sent = 0;
+  const clientOptions = { model: "google-cloud:gemini-decision-2", baseUrl: "https://proxy.example.org",
+    fetch: async () => { sent++; return Response.json({}); } };
+  await assert.rejects(scanRelations(relationInputOf(), { clientOptions }), /endpoint/);
+  assert.equal(sent, 0);
+});
+
 await testAsync("relations: detection preserves both citations without requiring executable repairs", async () => {
   const fixture = clientOf(); const input = relationInputOf();
   const report = await scanRelations(input, { client: fixture.client });

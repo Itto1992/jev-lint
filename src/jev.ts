@@ -26,6 +26,10 @@ import type { Question, Spend, SystemOneResponse } from "./types.ts";
 export const DEFAULT_BASE_URL = "https://api.typesafe.ai";
 export const DEFAULT_MODEL = "jev-1.14.0";
 
+export function isCloudModel(model?: string | null): boolean {
+  return !!model?.startsWith("google-cloud:");
+}
+
 /**
  * Where the key and the endpoint come from, in order.
  *
@@ -377,14 +381,15 @@ export class Jev implements AskClient {
     return "other";
   }
 
-  private responseKind({ status, headers }: Response, body: string | null): JevErrorKind {
-    if (status === 403 && bearerRefusal(headers.get("www-authenticate") ?? "")) return "auth";
-    const kind = Jev.classify(status, body ?? "", headers);
-    if (status !== 403 || kind !== "auth") return kind;
-    return body === null ? "other" : this.forbiddenKind(body);
+  private responseKind(response: Response, body: string | null): JevErrorKind {
+    const { status, headers } = response;
+    if (status !== 403) return Jev.classify(status, body ?? "", headers);
+    const challenged = bearerRefusal(headers.get("www-authenticate") ?? "");
+    if (!challenged && (body === null || isHtml(body, headers))) return "other";
+    return this.forbiddenKind(response, body, challenged);
   }
 
-  protected forbiddenKind(_body: string): JevErrorKind {
+  protected forbiddenKind(_response: Response, _body: string | null, _challenged: boolean): JevErrorKind {
     return this.endpointIdentity === this.baseUrl && this.baseUrl !== DEFAULT_BASE_URL ? "other" : "auth";
   }
 
@@ -415,6 +420,7 @@ export class Jev implements AskClient {
   get endpointIdentity(): string { return this.baseUrl; }
 
   protected checkCredentials(): void {
+    if (isCloudModel(this.model)) throw new JevError("Use the Google Cloud selector on run or a scan instead of the direct Jev client", { kind: "auth" });
     if (!this.apiKey) {
       throw new JevError(`no API key; ${API_KEY_SETUP}`, { kind: "auth" });
     }

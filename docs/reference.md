@@ -362,6 +362,11 @@ The caller needs `aiplatform.endpoints.predict`. Requests go to the project's
 global Decisions endpoint on `aiplatform.googleapis.com`. Each project gets
 its own verdict cache.
 
+In JavaScript, pass the selector as `model` to `run` or the audit `scan`,
+or as `clientOptions.model` to `scanDocuments`, `introspect`,
+`scanRelations` and `screenRelationWorkflow`. An explicit `client` takes
+precedence. The direct `Jev` client rejects Cloud model IDs.
+
 Pin a Cloud-capable release of `jev-lint` in the project's lockfile and use
 that version locally and in CI. Before downgrading, remove `google-cloud:`
 selections from configuration, CLI arguments and `JEV_LINT_MODEL`. Check
@@ -1631,6 +1636,9 @@ directory so older CLIs leave them intact during compaction. In the
 library, `loadDocumentLedger(dir, client.model)` selects the project's
 model for `replayDocuments(input, ledger)`. Pass `{ model }` as the third
 argument to replay a different project's answers from the same ledger.
+If compaction removes files while a Cloud reader opens them, the reader
+reloads the directory. Repeated changes stop the operation before a live
+scan can resubmit excerpts. Retry once compaction finishes.
 
 `jev-lint ledger compact` folds a ledger's files into one. With
 `--document-manifest`, it prunes obsolete answers to the default question

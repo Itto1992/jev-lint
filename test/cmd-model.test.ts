@@ -581,6 +581,49 @@ await testAsync("cmd-model: Google Cloud renews rejected ADC once and shares the
   });
 });
 
+await testAsync("cmd-model: a delayed refusal for superseded ADC leaves queued work on the new credential available", async () => {
+  await project(async () => {
+    for (const bearer of [false, true]) {
+      const old = stubAdc(), fresh = randomUUID();
+      let first!: () => void, fail!: () => void, waiting!: () => void, release!: () => void;
+      const started = new Promise<void>(resolve => { first = resolve; });
+      const late = new Promise<void>(resolve => { fail = resolve; });
+      const queued = new Promise<void>(resolve => { waiting = resolve; });
+      const permit = new Promise<void>(resolve => { release = resolve; });
+      let renewed = 0, original = 0;
+      const client = new Gemini({ cloudProject: "lint-project", model: "gemini-decision-2",
+        beforeSend: async () => { if (renewed) { waiting(); await permit; } },
+        fetch: async (_, init) => {
+          const header = new Headers(init?.headers).get("authorization");
+          if (header === `Bearer ${fresh}`) { renewed++; return cleanBatch(); }
+          if (header !== `Bearer ${old}`) throw new Error("unexpected authorization");
+          if (++original === 1) {
+            first();
+            await late;
+            return Response.json({ error: { status: "PERMISSION_DENIED" } }, {
+              status: 403, headers: bearer ? { "www-authenticate": 'Bearer error="invalid_token"' } : {},
+            });
+          }
+          process.env.JEV_TEST_GOOGLE_KEY = fresh;
+          return new Response(null, { status: 401 });
+        },
+      });
+      const session = requestSession(client);
+      const ask = () => session.askSplitting({}, { n: { type: "noul", instructions: {}, criteria: { true: "yes", false: "no" } } });
+      const stale = ask();
+      await started;
+      assert.ok((await ask()).answers?.n);
+      const next = ask();
+      await queued;
+      fail();
+      await assert.rejects(stale, /403/);
+      release();
+      assert.ok((await next).answers?.n);
+      assert.equal(renewed, 2);
+    }
+  });
+});
+
 await testAsync("cmd-model: Google Cloud stops after a second ADC rejection without disclosing the response", async () => {
   await project(async () => {
     const token = stubAdc();

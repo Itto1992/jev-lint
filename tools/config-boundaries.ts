@@ -13,7 +13,7 @@ export function configBoundaryViolations(path: string, text: string): BoundaryVi
   const protectedFields = new Set(["model", "apiKeyEnv", "ruleSettings", "at"]);
   const restrictedImports: Record<string, Set<string>> = {
     config: new Set(["loadConfig", "applyConfig", "resolveModel", "resolveModelSelection"]),
-    model: new Set(["createModelClient"]),
+    model: new Set(["createModelClient", "createLibraryClient"]),
   };
   const constructors = new Set<string>();
   const namespaces = new Map<string, string>();

@@ -67,6 +67,9 @@ export function answeringModel(requested: string | null = null, baseUrl: string 
   const spec = modelSpec(requested, baseUrl);
   return spec.provider === "google" && spec.cloudProject ? cloudModelIdentity(spec.cloudProject) : spec.model;
 }
+export function createLibraryClient(options: JevOptions = {}): AskClient {
+  return isCloudModel(resolveModel(options.model ?? null)) ? createModelClient(options) : new Jev(options);
+}
 export function createModelClient(options: JevOptions = {}): AskClient {
   const requested = resolveModel(options.model ?? null) ?? DEFAULT_MODEL;
   if (options.apiKey != null && !options.model?.startsWith("openrouter:") && !isGoogleSelection(options.model)) {

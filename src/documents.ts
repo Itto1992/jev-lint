@@ -1,8 +1,9 @@
 import { isDeepStrictEqual } from "node:util";
-import { Jev, DEFAULT_MODEL, requestSession, type AskClient, type JevOptions } from "./jev.ts";
+import { DEFAULT_MODEL, requestSession, type AskClient, type JevOptions } from "./jev.ts";
+import { answeringModel, createLibraryClient } from "./model.ts";
 import { relationDigest, readRelationJudgment, type RelationJudgment } from "./relation-contract.ts";
 import { Ledger } from "./ledger.ts";
-import { isCloudModel } from "./google-cloud.ts";
+import { CLOUD_MODEL, isCloudModel } from "./google-cloud.ts";
 import type { ChoiceQuestion } from "./types.ts";
 import { prepareQuestion } from "./relation-questions.ts";
 import { validateDocumentInput, type DocumentInput, type DocumentCandidate, type DocumentReport, type DocumentExcerpt } from "./document-contract.ts";
@@ -47,7 +48,12 @@ function documentNamespace(model?: string | null): string {
   return isCloudModel(model) ? "jev-lint-google-cloud-documents-judgments-1" : DOCUMENT_LEDGER_NAMESPACE;
 }
 export function loadDocumentLedger(dir: string = DEFAULT_DOCUMENT_LEDGER, model?: string | null): DocumentLedger {
-  return Object.assign(Ledger.load(dir, documentNamespace(model), readLedgerValue), { replayModel: model });
+  const namespace = documentNamespace(model);
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const ledger = Ledger.load(dir, namespace, readLedgerValue);
+    if (!isCloudModel(model) || !ledger.changedDuringLoad) return Object.assign(ledger, { replayModel: model });
+  }
+  throw new Error("Cloud document ledger changed repeatedly while reading; retry after compaction finishes");
 }
 
 /**
@@ -82,7 +88,7 @@ export interface ScanDocumentsOptions {
   resample?: boolean;
 }
 export async function scanDocuments(raw: DocumentInput, { client, clientOptions, snapshotCheck, question: rawQuestion = DOCUMENT_QUESTION, ledger, resample = false }: ScanDocumentsOptions = {}): Promise<DocumentReport> {
-  const input = structuredClone(raw); validateDocumentInput(input); client ??= new Jev(clientOptions);
+  const input = structuredClone(raw); validateDocumentInput(input); client ??= createLibraryClient(clientOptions);
   if (ledger && ledger.namespace !== documentNamespace(client.model)) throw new Error("Open the document ledger with loadDocumentLedger(dir, client.model)");
   const requests = isCloudModel(client.model) ? requestSession(client) : client;
   const question = prepareQuestion(rawQuestion), questionDigest = relationDigest({ q0000: question });
@@ -109,7 +115,8 @@ export async function scanDocuments(raw: DocumentInput, { client, clientOptions,
 export function replayDocuments(raw: DocumentInput, ledger: DocumentLedger, { model, question: rawQuestion = DOCUMENT_QUESTION }: { model?: string | null; question?: ChoiceQuestion } = {}): DocumentReport {
   const input = structuredClone(raw); validateDocumentInput(input);
   const question = prepareQuestion(rawQuestion), questionDigest = relationDigest({ q0000: question });
-  const asked = model ?? ledger.replayModel ?? process.env.JEV_LINT_MODEL ?? DEFAULT_MODEL;
+  const selected = model ?? ledger.replayModel ?? process.env.JEV_LINT_MODEL ?? DEFAULT_MODEL;
+  const asked = selected === `google-cloud:${CLOUD_MODEL}` ? answeringModel(selected) : selected;
   const errors: DocumentReport["errors"] = [];
   const candidates = input.comparisons.map((comparison) => {
     const recorded = ledger.get(documentJudgmentKey(comparison, questionDigest, asked));

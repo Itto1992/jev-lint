@@ -35,6 +35,16 @@ test("introspection: inventory finds applicable catalog rules without reading co
     assert.ok(!input.files.some((f) => f.path.startsWith("node_modules/") || f.path === ".env"));
   } finally { f.close(); }
 });
+await testAsync("introspection: invalid Cloud routing fails before transmitting inventory", async () => {
+  const f = fixture();
+  try {
+    const input = prepareIntrospection({ cwd: f.cwd, rules: f.rules });
+    await assert.rejects(introspect(input, { clientOptions: {
+      model: "google-cloud:gemini-decision-2", baseUrl: "https://proxy.example.org", fetch: async () => Response.json({}),
+    } }), /endpoint/);
+  } finally { f.close(); }
+});
+
 await testAsync("introspection: complete choices render only known enabled rules with shipped settings", async () => {
   const f = fixture();
   try {

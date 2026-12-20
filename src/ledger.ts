@@ -123,6 +123,9 @@ export class Ledger<V> {
   has(key: string): boolean { return this.pending.has(key) || this.resolved.has(key); }
   get size(): number { return new Set([...this.resolved.keys(), ...this.pending.keys()]).size; }
   get pendingCount(): number { return this.pending.size; }
+  get changedDuringLoad(): boolean {
+    return this.missingDuringLoad.some(file => !lstatSync(file, { throwIfNoEntry: false }));
+  }
   keys(): string[] { return [...new Set([...this.resolved.keys(), ...this.pending.keys()])].sort(); }
   entries(): Array<LedgerEntry<V>> { return this.keys().map((key) => this.winner(key)!); }
 
@@ -187,8 +190,7 @@ export class Ledger<V> {
     }
     let path: string | null;
     try {
-      if (this.missingDuringLoad.some(file => !lstatSync(file, { throwIfNoEntry: false })) ||
-          removed.some(file => !statSync(file, { throwIfNoEntry: false })?.isFile())) {
+      if (this.changedDuringLoad || removed.some(file => !statSync(file, { throwIfNoEntry: false })?.isFile())) {
         throw new Error("ledger changed during or after loading; reload and retry compaction");
       }
       path = kept.length ? this.write(kept, { model, compacted: true }) : null;
