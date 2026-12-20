@@ -184,6 +184,38 @@ await testAsync("cmd-model: a cached preliminary change cannot block a Cloud hoo
   });
 });
 
+await testAsync("cmd-model: replay distinguishes refused, cleared and confirmed Cloud instruction checks", async () => {
+  await project(async () => {
+    await installStagedCloudHook();
+    for (const [score, expected] of [[null, 3], [0.4, 0], [0.8, 1]] as const) {
+      let requests = 0;
+      globalThis.fetch = async (_, init) => {
+        requests++;
+        const { questions } = JSON.parse(String(init?.body));
+        const directive = "instruction" in JSON.parse(questions.q0.instructions);
+        if (directive && score === null) return Response.json({ error: { status: "PERMISSION_DENIED" } }, { status: 403 });
+        const answers = Object.fromEntries(Object.keys(questions).map(id => [id, { type: "noul", noul: directive ? score : 0.95 }]));
+        return Response.json({ answers, usage: { total_input_tokens: 10, total_output_tokens: 0 } });
+      };
+      const check = await cli(["commits", "--staged", "--cloud-hook", "--record", "run.json", "--force", "--json"]);
+      assert.equal(check.code, expected, check.log);
+      const replay = (...options: string[]) => cli(["replay", "run.json", "--no-config", "--json", ...options]);
+      const original = await replay();
+      assert.equal(original.code, expected, original.log);
+      if (score === null) assert.equal(original.value.stats.missing, 1);
+      else {
+        assert.equal((await replay("--at", "git/diff-follows-instructions=0.35")).code, 1);
+        assert.equal((await replay("--at", "git/diff-follows-instructions=0.9")).code, 0);
+        const record = JSON.parse(readFileSync("run.json", "utf8"));
+        record.answers[0].instructionScores = [-1];
+        writeFileSync("run.json", JSON.stringify(record));
+        assert.equal((await replay()).code, 3);
+      }
+      assert.equal(requests, 2);
+    }
+  });
+});
+
 await testAsync("cmd-model: a Cloud refusal keeps cached blocking staged changes without new submissions", async () => {
   await project(async () => {
     const git = await installStagedCloudHook();

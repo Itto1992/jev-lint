@@ -732,6 +732,7 @@ export interface Finding {
    * is retracted rather than printed, so this is never empty.
    */
   violates?: Array<{ file: string; line: number; breadcrumb: string; body: string; value: number }>;
+  instructionScores?: number[] | null;
 }
 
 export interface GateStats {

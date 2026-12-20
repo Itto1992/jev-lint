@@ -614,6 +614,9 @@ export async function run({
   results.push(...asked);
 
   let gated = gate(results, { cutoffs, unsureBelow, loose });
+  if (cloud) {
+    for (const f of gated.all) if (f.change && !f.reported) f.instructionScores = null;
+  }
   if (gated.findings.length > 0) {
     const attribution = requests.refused || cloud ? () => requests : () => requestSession(jev);
     const changes = cloud && !scope && results.some(r => r.cached && r.subject.rule.subject === "change")
@@ -844,6 +847,7 @@ async function attributeFindings(
     digest?: string;
   }
   const apply = ({ subject, finding, directives }: Asked, values: number[]) => {
+    if (cloud) finding.instructionScores = values;
     const at = cutoffFor(subject.rule, cutoffs);
     const violates = directives.flatMap(({ file, line, breadcrumb, body }, i) =>
       values[i]! >= at ? [{ file, line, breadcrumb, body, value: values[i]! }] : []);
@@ -895,6 +899,7 @@ async function attributeFindings(
       for (const { finding } of pending) {
         if (!finding.reported || finding.violates?.length) continue;
         finding.category = "advisory";
+        finding.instructionScores = null;
         const retry = "The instruction check is incomplete. Restore Google Cloud access and rerun. Use --force (force: true in JavaScript) to refresh all verdicts.";
         finding.nextCheck = finding.nextCheck ? `${finding.nextCheck} ${retry}` : retry;
       }
@@ -1055,6 +1060,7 @@ export function buildRecord(
       kind: f.kind ?? null,
       value: f.value,
       confidence: f.confidence,
+      ...(f.instructionScores !== undefined && { instructionScores: f.instructionScores }),
       arm: f.arm ?? null,
     })),
   };

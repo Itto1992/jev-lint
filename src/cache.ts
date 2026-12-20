@@ -42,6 +42,7 @@ import { createHash } from "node:crypto";
 import { statSync } from "node:fs";
 import { Ledger } from "./ledger.ts";
 import { ruleTextHash } from "./rules.ts";
+import { validInstructionScores } from "./questions.ts";
 import type { Answer, Batch, CacheEntry, Grouping, Question, Rule, RuleKind, StateArm, Subject } from "./types.ts";
 
 export interface StrictCacheScope { namespace: string; repository: string; endpoint: string; model: string; policyDigest?: string }
@@ -223,8 +224,8 @@ export class Cache {
 
   getAttribution(key: string, digest: string, count: number): number[] | null {
     const proof = this.entries.get(key)?.attribution;
-    if (proof?.digest !== digest || !Array.isArray(proof.values) || proof.values.length !== count) return null;
-    return proof.values.every(n => Number.isFinite(n) && n >= 0 && n <= 1) ? proof.values : null;
+    if (proof?.digest !== digest || !validInstructionScores(proof.values) || proof.values.length !== count) return null;
+    return proof.values;
   }
 
   setAttribution(key: string, digest: string, values: number[]): void {
