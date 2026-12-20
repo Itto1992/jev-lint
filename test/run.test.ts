@@ -1076,6 +1076,45 @@ await testAsync("run: a refusal still lets an empty instruction list retract a c
   } finally { rmSync(cwd, { recursive: true, force: true }); }
 });
 
+await testAsync("run: Cloud keeps a confirmed instruction when the next page exhausts its retries", async () => {
+  const { run } = await import("../src/run.ts");
+  const cwd = changeFixture();
+  const restore = stubCloudLogin(cwd);
+  try {
+    let recover = false;
+    const checked: string[] = [];
+    const client = new Gemini({ cloudProject: "lint-project", model: "gemini-decision-2", retries: 1,
+      fetch: async (_, init) => {
+        const { questions } = JSON.parse(String(init?.body));
+        if (Object.keys(questions).length > 1) return new Response("max_tokens_exceeded", { status: 400 });
+        const body = JSON.parse(questions.q0.instructions).body;
+        if (body) checked.push(body);
+        const last = body?.includes("changelog");
+        if (last && !recover) return new Response(null, { status: 503, headers: { "retry-after": "0" } });
+        return Response.json({ answers: { q0: { type: "noul", noul: last ? 0.1 : 0.9 } },
+          usage: { total_input_tokens: 10, total_output_tokens: 0 } });
+      },
+    });
+    const options = { cwd, client, rules: [changeRule({ severity: "error" })], paths: [], commits: { range: "HEAD" },
+      cachePath: join(cwd, "verdicts") };
+    const first = await run(options);
+    assert.match(first.errors![0].error, /503/);
+    assert.ok(!first.credentialRefused);
+    assert.equal(checked.filter(s => s.includes("changelog")).length, 2);
+    assert.ok(blocks(first.findings, "error"));
+    assert.match(first.findings[0]!.violates![0].body, /left-pad/);
+    recover = true;
+    checked.length = 0;
+    const resumed = await run(options);
+    assert.ok(blocks(resumed.findings, "error"));
+    assert.equal(resumed.errors?.length, 0);
+    assert.equal(checked.length, 1);
+    assert.match(checked[0]!, /changelog/);
+    await run(options);
+    assert.equal(checked.length, 1);
+  } finally { restore(); rmSync(cwd, { recursive: true, force: true }); }
+});
+
 await testAsync("run: Cloud replays complete instruction evidence at a new threshold without another request", async () => {
   const { run } = await import("../src/run.ts");
   const cwd = changeFixture();
