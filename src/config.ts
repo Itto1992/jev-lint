@@ -673,6 +673,11 @@ const launcher = path.join(astGrep, "ast-grep");
 fs.accessSync(launcher, fs.constants.X_OK);
 addTree(astGrep, launcher);
 if (add(launcher).subarray(0, 2).toString() === "#!") {
+  if (process.platform === "linux") {
+    process.report.excludeNetwork = true;
+    process.report.excludeEnv = true;
+    if (!process.report.getReport().header.glibcVersionRuntime) throw new Error("The ast-grep launcher requires glibc on Linux");
+  }
   const resolver = createRequire(fs.realpathSync(launcher)).resolve("./postinstall");
   const runtime = createRequire(resolver).resolve;
   add(resolver);
