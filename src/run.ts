@@ -15,7 +15,7 @@
  * at once, instead of once per rule per file.
  */
 import { isAbsolute, join } from "node:path";
-import { JevError, mapLimit, requestSession, DEFAULT_CONCURRENCY, type AskClient } from "./jev.ts";
+import { Jev, JevError, mapLimit, requestSession, DEFAULT_CONCURRENCY, type AskClient } from "./jev.ts";
 import { createLibraryClient, createModelClient, isGoogleSelection, modelCachePath, modelRules } from "./model.ts";
 import { resolveModel } from "./config.ts";
 import { assertCloudCacheModel, isCloudModel } from "./google-cloud.ts";
@@ -537,6 +537,7 @@ export async function run({
     ? await cache.startInstructionRefresh() : { instructionGeneration: 0 };
   const jev: AskClient = client ?? createLibraryClient({ apiKey, model, ...requestControls });
   const requests = requestSession(jev);
+  const proxy = jev instanceof Jev && jev.customJevProxy;
   const errors: RunError[] = [];
   let refusalReported = false;
   const reportFailure: ReportFailure = (batch, subjects, error, phase) => {
@@ -647,12 +648,12 @@ export async function run({
   const forReplay = cloud && recordInstructions
     ? gated.all.filter(f => f.change && !f.reported && f.value != null) : [];
   if (gated.findings.length || forReplay.length) {
-    const attribution = requests.refused || cloud ? () => requests : () => requestSession(jev);
+    const shared = requests.refused || cloud || proxy ? requests : null;
     const changes = (cloud || requests.refused) && !scope && results.some(r => r.cached && r.subject.rule.subject === "change")
       ? planFor((cloud ? [...wanted.values()].map(group => group[0]!) : keyed).filter(s => s.rule.subject === "change")) : batches;
     const evidence = cloud ? { model: cloudModel, cache, scope, force, wanted, gateOptions } : null;
     for (const candidates of [gated.findings, forReplay]) {
-      if (candidates.length) await attributeFindings(candidates, changes, attribution, reportFailure, evidence);
+      if (candidates.length) await attributeFindings(candidates, changes, jev, shared, reportFailure, evidence);
     }
     // Re-derived rather than patched by hand: the attribution pass can
     // retract a finding, and `collect` is what turns the findings array back
@@ -876,7 +877,8 @@ function buildDirectiveQuestion(directive: Directive, id: string): Question {
 async function attributeFindings(
   findings: Finding[],
   batches: Batch[],
-  sessionForJob: () => ReturnType<typeof requestSession>,
+  client: AskClient,
+  shared: ReturnType<typeof requestSession> | null,
   report: ReportFailure,
   cloud: {
     model: string; cache: Cache; scope: StrictCacheScope | null; force: boolean;
@@ -897,7 +899,7 @@ async function attributeFindings(
     digest?: string;
   }
 
-  const applyTo = ({ directives, verdicts }: Asked, twin: Subject, finding: Finding, skipped: boolean) => {
+  const applyTo = ({ directives, verdicts }: Asked, twin: Subject, finding: Finding) => {
     const chosen = selectInstructionVerdict(verdicts, finding.at)!;
     if (cloud && chosen.value !== finding.value) {
       const answer = { value: chosen.value, confidence: chosen.confidence, kind: twin.rule.kind };
@@ -906,7 +908,7 @@ async function attributeFindings(
       Object.assign(finding, decide(twin, answer, cloud.gateOptions));
     }
     const values = chosen.instructionScores;
-    if (cloud || finding.instructionScores !== undefined) finding.instructionScores = values;
+    if (cloud || shared?.refused) finding.instructionScores = values;
     if (!finding.reported) return;
     const at = finding.at;
     const violates = directives.flatMap(({ file, line, breadcrumb, body }, i) => {
@@ -919,17 +921,13 @@ async function attributeFindings(
       finding.messageId = "review";
       finding.reported = false;
       delete finding.nextCheck;
-    } else if (cloud || skipped) {
+    } else if (cloud || shared?.refused) {
       finding.category = "advisory";
       const retry = cloud
         ? "The Google Cloud instruction check is incomplete. Rerun to complete it or use --force (force: true in JavaScript) to refresh all verdicts."
         : "The instruction check is incomplete. Restore access and rerun with --force.";
       finding.nextCheck = finding.nextCheck ? `${finding.nextCheck} ${retry}` : retry;
     }
-  };
-
-  const apply = (item: Asked, skipped = false) => {
-    for (const { twin, finding } of item.matches) applyTo(item, twin, finding, skipped);
   };
 
   const jobs: Array<{ batch: Batch; asked: Asked[] }> = [];
@@ -980,26 +978,19 @@ async function attributeFindings(
         }
       }
       item.pending = item.verdicts.filter(v => needed.has(v.value) && v.instructionScores.includes(null));
-      if (!item.pending.length) {
-        apply(item);
-        continue;
-      }
+      if (!item.pending.length) continue;
       pending.push(item);
       checks.forEach((q, i) => {
         if (item.pending.some(v => v.instructionScores[i] === null)) questions[`${subject.id}-a${i}`] = q;
       });
     }
     if (!pending.length) return;
-    const jev = sessionForJob();
-    if (jev.refused) {
-      for (const item of pending) apply(item, true);
-      return;
-    }
+    const jev = shared ?? requestSession(client);
+    if (jev.refused) return;
     let result: Awaited<ReturnType<typeof jev.askBatch>>;
     try {
       result = await jev.askBatch(batch.state, questions);
     } catch (err: unknown) {
-      for (const item of pending) apply(item);
       report(batch, pending.length, err, "attribute");
       return;
     }
@@ -1018,7 +1009,6 @@ async function attributeFindings(
         }
         if (updated && cacheKey && digest) cloud?.cache.setAttribution(cacheKey, digest, instructionScores, value);
       }
-      apply(item);
       const missing = unanswered.size;
       if (missing > 0) {
         incomplete++;
@@ -1027,6 +1017,9 @@ async function attributeFindings(
     }
     if (result.failure) report(batch, incomplete, result.failure.cause, "attribute");
   });
+  for (const { asked } of jobs) for (const item of asked) {
+    for (const { twin, finding } of item.matches) applyTo(item, twin, finding);
+  }
 }
 
 /** Same identity as `identify`, for a `Finding` rather than a `Subject`. */

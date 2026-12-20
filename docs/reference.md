@@ -1437,6 +1437,11 @@ results, `--json` includes `cacheWriteFailed: true`. A blocking finding
 still exits `1`. An otherwise successful check exits `3`. For other providers,
 the CLI logs cache write failures to stderr and keeps the verdict exit code.
 
+When a [custom Jev proxy rejects the credential](audit-api.md), the runner
+keeps confirmed violations and marks changes awaiting instruction checks
+as advisory. A recording with interrupted instruction checks uses
+`jev-lint-run-2`. Restore access and use `--force` to check the changes again.
+
 For Google Cloud, the cache retains each answered instruction, even when
 a later request fails. Concurrent checks of the same change with the same
 whole-change score combine answers for matching instruction questions.

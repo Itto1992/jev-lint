@@ -419,12 +419,12 @@ export class Jev implements AskClient {
     return this.forbiddenKind(response, body, challenged);
   }
 
-  protected get customJevProxy(): boolean {
+  get customJevProxy(): boolean {
     return this.endpointIdentity === this.baseUrl && this.baseUrl !== DEFAULT_BASE_URL;
   }
 
-  protected forbiddenKind(_response: Response, _body: string | null, _challenged: boolean): JevErrorKind {
-    return this.customJevProxy ? "other" : "auth";
+  protected forbiddenKind(_response: Response, _body: string | null, challenged: boolean): JevErrorKind {
+    return this.customJevProxy && !challenged ? "other" : "auth";
   }
 
   get spent(): Spend {
@@ -559,9 +559,10 @@ export class Jev implements AskClient {
         await retry(err instanceof JevError ? err : new JevError(`network: ${String(err).slice(0, 200)}`, { kind: "transient" }));
         continue;
       }
-      if (session && (res.status === 401 || res.status === 402)) {
+      const proxyRefusal = res.status === 403 && this.customJevProxy && this.responseKind(res, null) === "auth";
+      if (session && (res.status === 401 || res.status === 402 || proxyRefusal)) {
         clearTimeout(timer);
-        const detail = this.httpErrorDetail(res.status, "", "auth") || (res.status === 401 ? "check credentials" : "check account credits");
+        const detail = this.httpErrorDetail(res.status, "", "auth") || (res.status === 402 ? "check account credits" : "check credentials");
         const refusal = new JevError(`HTTP ${res.status}: ${detail}`, { status: res.status, kind: "auth" });
         session.stop(refusal);
         void res.body?.cancel().catch(() => {});

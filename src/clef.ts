@@ -50,6 +50,7 @@ export class Clef extends Jev {
   }
 
   protected override estimateUsd(tokens: number): number { return tokens / 1_000_000 * CLEF_USD_PER_MTOK[this.clefModel]; }
+  override get customJevProxy(): boolean { return false; }
   override get endpointIdentity(): string { return `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(this.accountId)}/ai/run/@cf/cloudflare/${this.clefModel}`; }
 
   override async ask(state: unknown, questions: Record<string, Question>, untilRefused?: AbortSignal): Promise<SystemOneResponse> {

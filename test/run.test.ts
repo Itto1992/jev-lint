@@ -626,10 +626,14 @@ await testAsync("run: only a request-local proxy denial leaves queued verdicts a
     const paths = ["a.ts", "b.ts"];
     for (const path of paths) writeFileSync(join(cwd, path), "export function f() { return 1; }\n");
     const rule = noulRule({ language: "TypeScript", rule: { kind: "function_declaration" }, threshold: 0.7 });
-    for (const [status, body, challenge] of [
-      [401, "Denied", ""], [402, "Denied", ""],
-      [403, "Request blocked", ""], [403, '{"error":"blocked"}', ""],
-      [403, "Denied", 'Bearer error="insufficient_scope"'], [403, "Denied", 'Bearer error="invalid_token"'],
+    for (const [status, body, challenge, refused] of [
+      [401, "Denied", "", true], [402, "Denied", "", true],
+      [403, "Request blocked", "", false], [403, '{"error":"blocked"}', "", false],
+      [403, "Denied", 'Basic realm="proxy", error="invalid_token"', false],
+      [403, "Denied", 'Bearer error_description="denied, error=invalid_token"', false],
+      [403, "Denied", 'Bearer error="insufficient_scope"', true],
+      [403, "Denied", 'Bearer error="invalid_token"', true],
+      [403, "<html>Denied</html>", 'Basic realm="proxy", Bearer realm="api", error=invalid_token', true],
     ] as const) {
       let sent = 0;
       const client = new Jev({ apiKey: randomUUID(), baseUrl: "https://proxy.example.org",
@@ -642,7 +646,6 @@ await testAsync("run: only a request-local proxy denial leaves queued verdicts a
         },
       });
       const result = await run({ cwd, paths, rules: [rule], cachePath: null, client, concurrency: 2 });
-      const refused = status === 401 || status === 402;
       assert.equal(sent, refused ? 1 : 2, challenge);
       assert.equal(result.stats.missing, refused ? 2 : 1);
       assert.equal(result.stats.reported, refused ? 0 : 1);
@@ -1066,6 +1069,79 @@ await testAsync("run: a request-local proxy failure leaves later directive attri
     assert.equal(result.stats.missing, 1);
     assert.equal(result.stats.reported, 0);
     assert.ok(result.errors?.some(e => /403/.test(e.error)));
+  } finally { rmSync(cwd, { recursive: true, force: true }); }
+});
+
+await testAsync("run: explicit proxy refusals during attribution stop pending checks and explanations", async () => {
+  const { run, buildRecord } = await import("../src/run.ts");
+  const { cmdReplay } = await import("../src/cli/cmd-replay.ts");
+  const { parseArgs } = await import("../src/cli/args.ts");
+  const cwd = tempRepo([
+    { message: "First", files: { "AGENTS.md": AGENTS_MD, "a.ts": "export const a = 1;" } },
+    { message: "Second", files: { "b.ts": "export const b = 2;" } },
+  ]);
+  try {
+    for (const status of [403, 401, 402]) {
+      let checks = 0, explanations = 0;
+      const client = new Jev({
+        apiKey: randomUUID(), baseUrl: "https://proxy.example.org",
+        beforeSend: async ({ request }) => {
+          if (request === 4) await new Promise<void>(resolve => setImmediate(resolve));
+        },
+        fetch: async (_, init) => {
+          const questions: Record<string, Question> = JSON.parse(String(init?.body)).questions;
+          const q = Object.values(questions)[0];
+          if (q.type === "choice") explanations++;
+          if (isDirectiveQuestion(q) && ++checks === 1) return new Response("Denied", { status,
+            headers: status === 403 ? { "www-authenticate": 'Bearer error="invalid_token"' } : {} });
+          return Response.json({ answers: Object.fromEntries(Object.keys(questions).map(id => [id, { type: "noul", noul: 0.9 }])) });
+        },
+      });
+      const rules = [changeRule({ severity: "error", explain: { a: "Unsupported", b: "Overstated" } })];
+      const result = await run({ cwd, client, rules, paths: [], commits: { range: "HEAD" }, explain: true });
+      assert.equal(checks, 1);
+      assert.equal(explanations, 0);
+      assert.equal(result.errors?.length, 1);
+      assert.equal(result.stats.advisories, 2);
+      assert.ok(!blocks(result.findings, "error"));
+      const path = join(cwd, "run.json");
+      writeFileSync(path, JSON.stringify(buildRecord(result, { arm: null, cutoffs: {}, unsureBelow: null })));
+      const opts = parseArgs([path, "--no-config", "--json"], { color: false });
+      assert.equal(cmdReplay(opts, () => {}, () => {}), 3);
+    }
+  } finally { rmSync(cwd, { recursive: true, force: true }); }
+});
+
+await testAsync("run: overlapping proxy failures leave the same changes unconfirmed in either response order", async () => {
+  const { run } = await import("../src/run.ts");
+  const cwd = tempRepo([
+    { message: "First", files: { "AGENTS.md": AGENTS_MD, "a.ts": "export const a = 1;" } },
+    { message: "Second", files: { "b.ts": "export const b = 2;" } },
+  ]);
+  try {
+    for (const refusedFirst of [false, true]) {
+      let checks = 0, ready!: () => void;
+      const bothSent = new Promise<void>(resolve => { ready = resolve; });
+      const client = new Jev({
+        apiKey: randomUUID(), baseUrl: "https://proxy.example.org", retries: 0,
+        fetch: async (_, init) => {
+          const questions: Record<string, Question> = JSON.parse(String(init?.body)).questions;
+          if (!isDirectiveQuestion(Object.values(questions)[0])) {
+            return Response.json({ answers: Object.fromEntries(Object.keys(questions).map(id => [id, { type: "noul", noul: 0.9 }])) });
+          }
+          const refused = ++checks === 1;
+          if (checks === 2) ready();
+          await bothSent;
+          if (refused !== refusedFirst) await new Promise<void>(resolve => setImmediate(resolve));
+          return refused ? new Response(null, { status: 403, headers: { "www-authenticate": 'Bearer error="invalid_token"' } })
+            : new Response(null, { status: 503 });
+        },
+      });
+      const result = await run({ cwd, client, rules: [changeRule({ severity: "error" })], paths: [], commits: { range: "HEAD" } });
+      assert.equal(result.errors?.length, 2);
+      assert.equal(result.stats.advisories, 2);
+      assert.ok(!blocks(result.findings, "error"));
+    }
   } finally { rmSync(cwd, { recursive: true, force: true }); }
 });
 
