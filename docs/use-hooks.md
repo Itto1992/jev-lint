@@ -327,6 +327,11 @@ if [ "$status" -ne 0 ] && [ "$status" -ne 3 ]; then
 fi
 ```
 
+If Google Cloud rejects the credential during staged code review, the
+installed Cloud pre-commit hook skips the staged-change review. It still
+blocks on findings at or above the threshold. Other request failures let
+the second check run.
+
 The output still says `N without a verdict`, and that line is never noise:
 it is how you know the run had nothing to say rather than nothing to
 report.

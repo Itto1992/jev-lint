@@ -87,6 +87,7 @@ function hookProject() {
     import { main } from "${new URL("../src/cli/main.ts", import.meta.url).href}";
     globalThis.fetch = async url => {
       appendFileSync("sent", new URL(url).hostname + "\\n");
+      if (process.env.JEV_TEST_DENIED === "1") return Response.json({ error: { status: "PERMISSION_DENIED" } }, { status: 403 });
       return new Response(null, { status: 403 });
     };
     process.exitCode = await main(process.argv.slice(2));
@@ -97,17 +98,18 @@ function hookProject() {
 await testAsync("cmd-model: installed Cloud hooks run the local CLI only for the selected Cloud model", async () => {
   await project(async () => {
     stubAdc();
-    hookProject();
+    const git = hookProject();
+    git("add", "AGENTS.md");
     writeFileSync("npx", "#!/bin/sh\necho called >> npx-calls\nexit 23\n", { mode: 0o755 });
     for (const hook of ["pre-commit", "pre-push"]) {
       const install = () => cli(["init", `--${hook}`, "--cloud-hook", "--json"]);
       assert.equal((await install()).code, 2);
-      const run = (model: string, project = "lint-project", expected = 0) => {
+      const run = (model: string, project = "lint-project", expected = 0, denied = false) => {
         writeFileSync("sent", "");
         writeFileSync(".jev-lint.yaml", `model: ${model}\napiKeyEnv: JEV_TEST_GOOGLE_KEY\nrules: { typescript/fn-name-promises: on, git/commit-message-describes-diff: on, git/diff-follows-instructions: on }\n`);
         const result = spawnSync("sh", [`.git/hooks/${hook}`], { encoding: "utf8", env: { ...process.env,
           TYPESAFE_API_KEY: "", TYPESAFEAI_API_KEY: "", OPENROUTER_API_KEY: "", GEMINI_API_KEY: "",
-          JEV_LINT_GOOGLE_CLOUD_PROJECT: project, JEV_LINT_MODEL: cloudModel, JEV_LINT_API_KEY_HOOK: "1" } });
+          JEV_TEST_DENIED: denied ? "1" : "", JEV_LINT_GOOGLE_CLOUD_PROJECT: project, JEV_LINT_MODEL: cloudModel, JEV_LINT_API_KEY_HOOK: "1" } });
         assert.equal(result.status, expected, result.stderr);
         return readFileSync("sent", "utf8");
       };
@@ -122,7 +124,11 @@ await testAsync("cmd-model: installed Cloud hooks run the local CLI only for the
       assert.equal(run("google:gemini-decision-2", ""), "");
       writeFileSync(executable, body, { mode: 0o755 });
       assert.equal(run("google:gemini-decision-2"), "");
-      assert.match(run(cloudModel), /^(aiplatform\.googleapis\.com\n)+$/);
+      const endpoint = "aiplatform.googleapis.com\n";
+      if (hook === "pre-commit") {
+        assert.equal(run(cloudModel), endpoint.repeat(2));
+        assert.equal(run(cloudModel, "lint-project", 0, true), endpoint);
+      } else assert.match(run(cloudModel), /^(aiplatform\.googleapis\.com\n)+$/);
       rmSync(executable);
     }
     assert.equal(existsSync("npx-calls"), false);
