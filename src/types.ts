@@ -783,6 +783,7 @@ export interface GateResult {
 
 export interface CacheEntry {
   value: number;
+  attribution?: { digest: string; values: number[] };
   confidence: number | null;
   kind: RuleKind;
   rule?: string;

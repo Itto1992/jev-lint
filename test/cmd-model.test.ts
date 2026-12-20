@@ -137,14 +137,56 @@ await testAsync("cmd-model: installed Cloud hooks run the local CLI only for the
   });
 });
 
+async function installStagedCloudHook() {
+  stubAdc();
+  const git = hookProject();
+  git("add", "AGENTS.md");
+  writeFileSync(".jev-lint.yaml", `model: ${cloudModel}\nrules: { typescript/fn-name-promises: on, git/diff-follows-instructions: { severity: error } }\n`);
+  writeFileSync("node_modules/.bin/jev-lint", `#!/bin/sh\nexec "${process.execPath}" --experimental-strip-types hook.mjs "$@"\n`, { mode: 0o755 });
+  assert.equal((await cli(["init", "--pre-commit", "--cloud-hook", "--json"])).code, 0);
+  return git;
+}
+
+await testAsync("cmd-model: a cached preliminary change cannot block a Cloud hook before its instruction check", async () => {
+  await project(async () => {
+    await installStagedCloudHook();
+    let restored = false, checks = 0, verdicts = 0;
+    globalThis.fetch = async (_, init) => {
+      const { questions } = JSON.parse(String(init?.body));
+      const directive = "instruction" in JSON.parse(questions.q0.instructions);
+      if (directive) {
+        checks++;
+        if (!restored) return Response.json({ error: { status: "PERMISSION_DENIED" } }, { status: 403 });
+      } else verdicts++;
+      const answers = Object.fromEntries(Object.keys(questions).map(k => [k, { type: "noul", noul: directive ? 0.1 : 0.95 }]));
+      return Response.json({ answers, usage: { total_input_tokens: 10, total_output_tokens: 0 } });
+    };
+    const args = ["commits", "--staged", "--cloud-hook", "--fail-on", "error", "--json"];
+    const first = await cli(args);
+    assert.equal(first.code, 3, first.log);
+    assert.equal(first.value.findings[0].category, "advisory");
+    assert.match(first.value.findings[0].nextCheck, /instruction check is incomplete/);
+    writeFileSync("sent", "");
+    writeFileSync("calls", "");
+    const hook = spawnSync("git", ["hook", "run", "pre-commit"], { encoding: "utf8", env: { ...process.env, JEV_TEST_DENIED: "1" } });
+    assert.equal(hook.status, 0, hook.stderr);
+    assert.match(hook.stdout + hook.stderr, /instruction check is incomplete/);
+    assert.equal(readFileSync("sent", "utf8"), "aiplatform.googleapis.com\n");
+    assert.equal(readFileSync("calls", "utf8"), "called\n");
+    restored = true;
+    for (let i = 0; i < 2; i++) {
+      const next = await cli(args);
+      assert.equal(next.code, 0, next.log);
+      assert.equal(next.value.findings.length, 0);
+    }
+    assert.equal(verdicts, 1);
+    assert.equal(checks, 2);
+  });
+});
+
 await testAsync("cmd-model: a Cloud refusal keeps cached blocking staged changes without new submissions", async () => {
   await project(async () => {
-    stubAdc();
-    const git = hookProject();
-    git("add", "AGENTS.md");
-    writeFileSync(".jev-lint.yaml", `model: ${cloudModel}\nrules: { typescript/fn-name-promises: on, git/diff-follows-instructions: { severity: error } }\n`);
-    writeFileSync("node_modules/.bin/jev-lint", `#!/bin/sh\nexec "${process.execPath}" --experimental-strip-types hook.mjs "$@"\n`, { mode: 0o755 });
-    assert.equal((await cli(["init", "--pre-commit", "--cloud-hook", "--json"])).code, 0);
+    const git = await installStagedCloudHook();
     globalThis.fetch = async (_, init) => {
       const { questions } = JSON.parse(String(init?.body));
       const answers = Object.fromEntries(Object.keys(questions).map(k => [k, { type: "noul", noul: 0.95 }]));

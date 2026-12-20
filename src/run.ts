@@ -24,7 +24,7 @@ import { resolveSubject, widenCommentCapture } from "./state.ts";
 import { buildExplainQuestion, questionId, readAnswer, readChoice } from "./questions.ts";
 import { planBatches, DEFAULT_BATCH_SIZE } from "./batch.ts";
 import { schedule, planMixed, DEFAULT_RULE_BATCH_CAP, type Schedule } from "./schedule.ts";
-import { Cache, verdictKey, contextKey, strictVerdictKey, type StrictCacheScope } from "./cache.ts";
+import { Cache, verdictKey, contextKey, strictVerdictKey, attributionDigest, type StrictCacheScope } from "./cache.ts";
 import { isUsableAnswer } from "./questions.ts";
 import type { RequestControls } from "./request-control.ts";
 import { gate, collect } from "./gate.ts";
@@ -477,10 +477,10 @@ export async function run({
   // a smaller set and reach a different answer -- and since the axis is part of
   // the cache key, a verdict would then be stored under the key of an axis it
   // was not asked on.
-  const batches =
-    group === "auto"
-      ? planMixed(toAsk, plan!.fileAxisRules, { sources, symbols, tests, batchSize, ruleBatchCap })
-      : planBatches(toAsk, { batchSize, sources, symbols, tests, group });
+  const planFor = (items: Subject[]) => group === "auto"
+    ? planMixed(items, plan!.fileAxisRules, { sources, symbols, tests, batchSize, ruleBatchCap })
+    : planBatches(items, { batchSize, sources, symbols, tests, group });
+  const batches = planFor(toAsk);
 
   if (dryRun) {
     return {
@@ -613,17 +613,19 @@ export async function run({
   const asked = passes === 1 ? (perPass[0] ?? []) : mergePasses(perPass, cutoffs);
   results.push(...asked);
 
-  if (persistTo) cache.save({ model: jev.servedModel ?? jev.model });
-
   let gated = gate(results, { cutoffs, unsureBelow, loose });
   if (gated.findings.length > 0) {
     const attribution = requests.refused || cloud ? () => requests : () => requestSession(jev);
-    await attributeFindings(gated.findings, batches, attribution, reportFailure, cutoffs, cloud);
+    const changes = cloud && !scope && results.some(r => r.cached && r.subject.rule.subject === "change")
+      ? planFor(keyed.filter(s => s.rule.subject === "change")) : batches;
+    await attributeFindings(gated.findings, changes, attribution, reportFailure, cutoffs,
+      cloud ? { model: jev.model, cache, scope, force } : null);
     // Re-derived rather than patched by hand: the attribution pass can
     // retract a finding, and `collect` is what turns the findings array back
     // into the lists and the counts a report reads (see gate.ts).
     gated = collect(gated.all, { cutoffs, unsureBelow, loose });
   }
+  if (persistTo) cache.save({ model: jev.servedModel ?? jev.model });
   if (explain && !requests.refused) await explainFindings(gated.findings, batches, requests, reportFailure);
   // Attached by identity rather than by position: `gate` happens to map 1:1
   // over its input, and relying on that is the same coupling that once
@@ -806,9 +808,8 @@ function buildDirectiveQuestion(directive: Directive, id: string): Question {
  * whole document, which is cheap and names nothing a reader can act on. This
  * pass splits the same documents the verdict was already asked against
  * (`splitDirectives`) into directives, asks one true/false question per
- * directive -- all in a single `askSplitting` against the batch's own state,
- * so the diff and the documents are not sent twice -- and attaches every
- * directive at or over the rule's own cutoff to the finding as `violates`,
+ * directive against the batch's own state, and attaches every directive
+ * at or over the rule's own cutoff to the finding as `violates`,
  * strongest first.
  *
  * A finding left with no directive over the cutoff is retracted: `messageId`
@@ -816,8 +817,6 @@ function buildDirectiveQuestion(directive: Directive, id: string): Question {
  * gate that cannot name which instruction it means is not one worth turning
  * an exit code over, so recall spent in the first pass buys precision here.
  *
- * A failed request or an incomplete set of usable directive answers leaves
- * the affected finding as the verdict pass left it, and reports an error.
  * An unanswered question is not evidence the verdict was wrong.
  *
  * Question ids are `${subject.id}-a${i}`: a subject's own id is unique
@@ -832,7 +831,7 @@ async function attributeFindings(
   sessionForJob: () => ReturnType<typeof requestSession>,
   report: ReportFailure,
   cutoffs: Record<string, number>,
-  cloud: boolean,
+  cloud: { model: string; cache: Cache; scope: StrictCacheScope | null; force: boolean } | null,
 ): Promise<void> {
   const byIdentity = new Map<string, Finding>();
   for (const f of findings) byIdentity.set(findingIdentity(f), f);
@@ -841,7 +840,20 @@ async function attributeFindings(
     subject: Subject;
     finding: Finding;
     directives: Directive[];
+    cacheKey?: string;
+    digest?: string;
   }
+  const apply = ({ subject, finding, directives }: Asked, values: number[]) => {
+    const at = cutoffFor(subject.rule, cutoffs);
+    const violates = directives.flatMap(({ file, line, breadcrumb, body }, i) =>
+      values[i]! >= at ? [{ file, line, breadcrumb, body, value: values[i]! }] : []);
+    if (violates.length) finding.violates = violates.sort((a, b) => b.value - a.value);
+    else {
+      finding.messageId = "review";
+      finding.reported = false;
+      delete finding.nextCheck;
+    }
+  };
   const jobs: Array<{ batch: Batch; asked: Asked[] }> = [];
   for (const batch of batches) {
     const asked: Asked[] = [];
@@ -857,28 +869,33 @@ async function attributeFindings(
 
   await mapLimit(jobs, DEFAULT_CONCURRENCY, async ({ batch, asked }) => {
     const questions: Record<string, Question> = {};
-    for (const { subject, directives } of asked) {
-      directives.forEach((directive, i) => {
-        questions[`${subject.id}-a${i}`] = buildDirectiveQuestion(directive, `${subject.id}-a${i}`);
-      });
-    }
-    // No directives in the documents at all: nothing to attribute to and
-    // nothing to ask. Retracted the same way as a directive that never
-    // cleared the cutoff would leave it -- see the loop below -- without
-    // spending a request that would come back with no answers either way.
-    if (Object.keys(questions).length === 0) {
-      for (const { finding } of asked) {
-        finding.messageId = "review";
-        finding.reported = false;
-        delete finding.nextCheck;
+    const pending: Asked[] = [];
+    for (const item of asked) {
+      const { subject, directives } = item;
+      if (!directives.length) {
+        apply(item, []);
+        continue;
       }
-      return;
+      const checks = directives.map((d, i) => buildDirectiveQuestion(d, `${subject.id}-a${i}`));
+      if (cloud?.cache.path && subject.key) {
+        item.cacheKey = cloud.scope ? strictVerdictKey(batch, subject, cloud.scope) : subject.key;
+        item.digest = attributionDigest(cloud.model, batch, checks);
+        const cached = !cloud.force && cloud.cache.getAttribution(item.cacheKey, item.digest, checks.length);
+        if (cached) {
+          apply(item, cached);
+          continue;
+        }
+      }
+      pending.push(item);
+      checks.forEach((q, i) => { questions[`${subject.id}-a${i}`] = q; });
     }
+    if (!pending.length) return;
     const markRefused = () => {
       if (!cloud) return;
-      for (const { finding } of asked) {
+      for (const { finding } of pending) {
         if (!finding.reported || finding.violates?.length) continue;
-        const retry = "The instruction check is incomplete. Restore Google Cloud access and rerun with --force (force: true in JavaScript).";
+        finding.category = "advisory";
+        const retry = "The instruction check is incomplete. Restore Google Cloud access and rerun. Use --force (force: true in JavaScript) to refresh all verdicts.";
         finding.nextCheck = finding.nextCheck ? `${finding.nextCheck} ${retry}` : retry;
       }
     };
@@ -887,8 +904,8 @@ async function attributeFindings(
     try {
       const { response: res, failure } = await jev.askBatch(batch.state, questions);
       let incomplete = 0;
-      for (const { subject, finding, directives } of asked) {
-        const at = cutoffFor(subject.rule, cutoffs);
+      for (const item of pending) {
+        const { subject, directives } = item;
         const answers = directives.map((_, i) => readAnswer(res.answers, `${subject.id}-a${i}`, "noul"));
         const missing = answers.filter((a) => a === null).length;
         if (missing > 0) {
@@ -896,21 +913,9 @@ async function attributeFindings(
           else report(batch, 1, `${subject.id}: ${missing} missing or unusable answer(s); finding kept`, "attribute");
           continue;
         }
-        const violates: NonNullable<Finding["violates"]> = [];
-        directives.forEach((directive, i) => {
-          const answer = answers[i];
-          if (answer && answer.value >= at) {
-            violates.push({ file: directive.file, line: directive.line, breadcrumb: directive.breadcrumb, body: directive.body, value: answer.value });
-          }
-        });
-        if (violates.length > 0) {
-          violates.sort((a, b) => b.value - a.value);
-          finding.violates = violates;
-        } else {
-          finding.messageId = "review";
-          finding.reported = false;
-          delete finding.nextCheck;
-        }
+        const values = answers.map(a => a!.value);
+        if (item.cacheKey && item.digest) cloud?.cache.setAttribution(item.cacheKey, item.digest, values);
+        apply(item, values);
       }
       if (failure) {
         markRefused();
@@ -918,7 +923,7 @@ async function attributeFindings(
       }
     } catch (err: unknown) {
       if (err instanceof JevError && err.kind === "auth") markRefused();
-      report(batch, asked.length, err, "attribute");
+      report(batch, pending.length, err, "attribute");
     }
   });
 }

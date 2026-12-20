@@ -42,13 +42,17 @@ import { createHash } from "node:crypto";
 import { statSync } from "node:fs";
 import { Ledger } from "./ledger.ts";
 import { ruleTextHash } from "./rules.ts";
-import type { Answer, Batch, CacheEntry, Grouping, Rule, RuleKind, StateArm, Subject } from "./types.ts";
+import type { Answer, Batch, CacheEntry, Grouping, Question, Rule, RuleKind, StateArm, Subject } from "./types.ts";
 
 export interface StrictCacheScope { namespace: string; repository: string; endpoint: string; model: string; policyDigest?: string }
 
 export function strictVerdictKey(batch: Batch, subject: Subject, scope: StrictCacheScope): string {
   return createHash("sha256").update(JSON.stringify({ schema: "jev-lint-strict-1", questions: "jev-lint-questions-1", scope,
     state: batch.state, payload: batch.questions, subject: subject.id })).digest("hex");
+}
+
+export function attributionDigest(model: string, batch: Batch, questions: Question[]): string {
+  return createHash("sha256").update(JSON.stringify(["jev-lint-instructions-1", model, batch.state, questions])).digest("hex");
 }
 
 export const DEFAULT_CACHE_PATH = ".jev-lint/verdicts";
@@ -215,6 +219,20 @@ export class Cache {
     this.entries.set(key, entry);
     this.pending.set(key, entry);
     this.writes += 1;
+  }
+
+  getAttribution(key: string, digest: string, count: number): number[] | null {
+    const proof = this.entries.get(key)?.attribution;
+    if (proof?.digest !== digest || !Array.isArray(proof.values) || proof.values.length !== count) return null;
+    return proof.values.every(n => Number.isFinite(n) && n >= 0 && n <= 1) ? proof.values : null;
+  }
+
+  setAttribution(key: string, digest: string, values: number[]): void {
+    const entry = this.entries.get(key);
+    if (!entry) return;
+    const attribution = { digest, values };
+    if (this.pending.get(key) === entry) entry.attribution = attribution;
+    else this.set(key, entry, { ...entry, attribution });
   }
 
   private readonly pending = new Map<string, CacheEntry>();

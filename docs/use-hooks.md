@@ -329,7 +329,9 @@ fi
 
 If Google Cloud rejects the credential during staged code review, the
 installed Cloud pre-commit hook checks the staged change using cached
-verdicts only. Findings at or above the threshold still block the commit.
+verdicts only. Cached violations confirmed by the individual instruction
+checks still block at the configured threshold. A change awaiting those
+checks appears as an advisory. Restore access and rerun to complete them.
 Other request failures let the second check use live requests.
 
 The output still says `N without a verdict`, and that line is never noise:
