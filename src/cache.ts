@@ -294,7 +294,10 @@ export class Cache {
     });
     const attribution = { digest, values, orders };
     if (this.pending.get(key) === entry) entry.attribution = attribution;
-    else this.stage(key, { ...entry, attribution, at: checked.at });
+    else {
+      const verdictOrder = this.ledger?.storedOrder(key) ?? entry.verdictOrder;
+      this.stage(key, { ...entry, attribution, verdictOrder, at: verdictOrder?.at ?? entry.at });
+    }
   }
 
   private readonly pending = new Map<string, CacheEntry>();
@@ -308,13 +311,16 @@ export class Cache {
       // A key the ledger cannot hold is one lost verdict, not a lost save.
       for (const [key, entry] of this.pending) {
         const previous = ledger.get(key);
-        if (typeof previous?.at === "string" && entry.at && (entry.attribution || previous.attribution)) {
+        if (!entry.verdictOrder && typeof previous?.at === "string" && entry.at && (entry.attribution || previous.attribution)) {
           const last = Date.parse(previous.at);
           if (Date.parse(entry.at) <= last) entry.at = new Date(last + 1).toISOString();
         }
         try { ledger.put(key, entry, entry.at); } catch { /* skipped */ }
       }
       ledger.flush({ model });
+      for (const [key, entry] of this.pending) {
+        if (entry.attribution) this.entries.set(key, ledger.get(key) ?? entry);
+      }
       this.pending.clear();
       return true;
     } catch (err: unknown) {

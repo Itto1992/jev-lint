@@ -133,6 +133,11 @@ export class Ledger<V> {
     return stored ? { key, at: stored.at, value: stored.value } : null;
   }
 
+  storedOrder(key: string): LedgerOrder | undefined {
+    const row = this.resolved.get(key);
+    return row && { at: row.at, file: row.file };
+  }
+
   get(key: string): V | null { return this.winner(key)?.value ?? null; }
   has(key: string): boolean { return this.pending.has(key) || this.resolved.has(key); }
   get size(): number { return new Set([...this.resolved.keys(), ...this.pending.keys()]).size; }
