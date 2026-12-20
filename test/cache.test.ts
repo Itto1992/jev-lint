@@ -102,6 +102,41 @@ test("cache: adding scores to a loaded verdict cannot displace a newer verdict",
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+await testAsync("cache: a fresh checkout continues Cloud refreshes after the last stored verdict", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "jev-resume-checkout-"));
+  try {
+    writeVersion(dir, "stored", "2099-10-01T00:00:01Z", 0.9, 15, [0.9]);
+    const check = Cache.load(dir);
+    const refresh = await check.startInstructionRefresh();
+    check.set("item", { value: 0.1, kind: "noul", confidence: null }, refresh);
+    assert.ok(check.save());
+    Ledger.load(dir, CACHE_SCHEMA, readCacheEntry).compact();
+    const cache = Cache.load(dir);
+    assert.equal(cache.get("item", "noul")?.value, 0.1);
+    assert.equal(cache.getAttribution("item", "context", 1), null);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("cache: loading a later snapshot cannot promote an earlier Cloud refresh", () => {
+  const dir = mkdtempSync(join(tmpdir(), "jev-reservation-"));
+  try {
+    const delayed = { instructionGeneration: 1, instructionRefresh: "first" };
+    const newest = { instructionGeneration: 2, instructionRefresh: "second" };
+    const store = (value: number, refresh: typeof delayed) => {
+      const cache = Cache.load(dir);
+      cache.set("item", { value, kind: "noul", confidence: null }, refresh);
+      cache.setAttribution("item", "context", [value]);
+      assert.ok(cache.save());
+    };
+    store(0.9, newest);
+    store(0.1, delayed);
+    Ledger.load(dir, CACHE_SCHEMA, readCacheEntry).compact();
+    const cache = Cache.load(dir);
+    assert.equal(cache.get("item", "noul")?.value, 0.9);
+    assert.deepEqual(cache.getAttribution("item", "context", 1), [0.9]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("cache: compaction keeps overlapping evidence for each distinct cold verdict", () => {
   for (const [a, b, c] of ["abc", "acb", "bac", "bca", "cab", "cba"]) {
     const dir = mkdtempSync(join(tmpdir(), "jev-cold-"));

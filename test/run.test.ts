@@ -1,7 +1,7 @@
 import { strict as assert } from "node:assert";
 import { randomUUID } from "node:crypto";
 import { Cache } from "../src/cache.ts";
-import { mkdtempSync, writeFileSync, readFileSync, rmSync, mkdirSync, realpathSync } from "node:fs";
+import { mkdtempSync, writeFileSync, readFileSync, rmSync, mkdirSync, realpathSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import { planBatches } from "../src/batch.ts";
@@ -1317,6 +1317,65 @@ for (const warmStart of [false, true]) {
     });
   }
 }
+
+await testAsync("run: a blocked Cloud refresh reservation preserves evidence and makes no submission", async () => {
+  const { run } = await import("../src/run.ts");
+  const cwd = changeFixture();
+  try {
+    const cachePath = join(cwd, "cache");
+    const client = fakeClient(() => 0.9);
+    client.model = "google-cloud:gemini-decision-2@lint-project";
+    const opts = { cwd, rules: [changeRule({ severity: "error" })], paths: [], commits: { range: "HEAD" },
+      cachePath, client };
+    await run({ ...opts, force: true, dryRun: true });
+    assert.equal(existsSync(cachePath), false);
+    assert.ok(blocks((await run(opts)).findings, "error"));
+    const counter = join(cachePath, ".jev-lint-refresh");
+    writeFileSync(counter, "occupied");
+    const count = client.spent.calls;
+    await assert.rejects(run({ ...opts, force: true }), /refresh/i);
+    assert.ok(blocks((await run(opts)).findings, "error"));
+    assert.equal(client.spent.calls, count);
+    assert.equal(readFileSync(counter, "utf8"), "occupied");
+  } finally { rmSync(cwd, { recursive: true, force: true }); }
+});
+
+await testAsync("run: a later Cloud refresh in another process wins across a clock rollback", async () => {
+  const { run } = await import("../src/run.ts");
+  const { execFileSync } = await import("node:child_process");
+  const cwd = changeFixture();
+  try {
+    const client = fakeClient(() => 0.1);
+    client.model = "google-cloud:gemini-decision-2@lint-project";
+    const opts = { cwd, rules: [changeRule({ severity: "error" })], paths: [], commits: { range: "HEAD" },
+      cachePath: join(cwd, "cache"), client };
+    const { dispatched, release } = pauseRequests(client);
+    const late = run({ ...opts, force: true });
+    await Promise.race([dispatched, late.then(() => assert.fail("missing refresh"))]);
+    try {
+      execFileSync(process.execPath, ["--experimental-strip-types", "--input-type=module", "--eval", `
+        import { run } from "${new URL("../src/run.ts", import.meta.url).href}";
+        import { changeRule, fakeClient } from "${new URL("./builders.ts", import.meta.url).href}";
+        import { blocks } from "${new URL("../src/gate.ts", import.meta.url).href}";
+        const client = fakeClient(() => 0.9);
+        client.model = process.argv[3];
+        const earlier = Date.now() - 60000;
+        globalThis.performance = { timeOrigin: earlier, now: () => 0 };
+        globalThis.Date = class extends Date {
+          constructor(...args) { super(...(args.length ? args : [earlier])); }
+          static now() { return earlier; }
+        };
+        const result = await run({ client, cwd: process.argv[1], cachePath: process.argv[2], force: true,
+          rules: [changeRule({ severity: "error" })], paths: [], commits: { range: "HEAD" } });
+        if (!blocks(result.findings, "error")) throw new Error("expected a blocking refresh");
+      `, cwd, opts.cachePath, client.model], { timeout: 15000 });
+    } finally { release(); }
+    assert.equal((await late).stats.reported, 0);
+    const warm = await run(opts);
+    assert.equal(warm.cachedCount, 1);
+    assert.ok(blocks(warm.findings, "error"));
+  } finally { rmSync(cwd, { recursive: true, force: true }); }
+});
 
 await testAsync("run: a late instruction answer cannot undo a forced Cloud check", async () => {
   const { run } = await import("../src/run.ts");

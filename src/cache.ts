@@ -28,7 +28,7 @@
  *
  * Three properties the rest of the tool relies on:
  *
- *   - **It never throws.** Missing, unreadable, malformed, wrong schema: all of
+ *   - **Reads tolerate misses.** Missing, unreadable, malformed, wrong schema: all of
  *     them mean "no verdict" and the run continues. A review tool that can
  *     break the build is worse than no review tool.
  *   - **An incomplete entry is a miss, not a zero.** An entry without the
@@ -39,7 +39,9 @@
  *     not in a build-artifact directory.
  */
 import { createHash, randomUUID } from "node:crypto";
-import { statSync } from "node:fs";
+import { lstatSync, mkdirSync, readdirSync, renameSync, statSync } from "node:fs";
+import { join } from "node:path";
+import { setTimeout as wait } from "node:timers/promises";
 import { Ledger, compareOrder, isLedgerTime, type Resolved } from "./ledger.ts";
 import { ruleTextHash } from "./rules.ts";
 import { isCloudModel } from "./jev.ts";
@@ -151,14 +153,6 @@ export function verdictKey(
 export function readCacheEntry(raw: unknown): CacheEntry | null {
   const e = raw as Partial<CacheEntry> | null;
   return e && typeof e === "object" && typeof e.value === "number" && Number.isFinite(e.value) && typeof e.kind === "string" ? (e as CacheEntry) : null;
-}
-
-let lastRefresh = 0;
-
-export function startInstructionRefresh(): string {
-  const micros = Math.floor((performance.timeOrigin + performance.now()) * 1000);
-  lastRefresh = Math.max(micros, lastRefresh + 1);
-  return `${String(lastRefresh).padStart(16, "0")}-${randomUUID()}`;
 }
 
 function generation(entry: CacheEntry): number {
@@ -295,6 +289,43 @@ export class Cache {
     return cache;
   }
 
+  async startInstructionRefresh(): Promise<Partial<CacheEntry>> {
+    if (!this.path) return {};
+    let floor = 0;
+    for (const entry of this.entries.values()) floor = Math.max(floor, generation(entry));
+    const counter = join(this.path, ".jev-lint-refresh");
+    try {
+      mkdirSync(this.path, { recursive: true });
+      try {
+        mkdirSync(counter);
+        mkdirSync(join(counter, "0"));
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+        if (!lstatSync(counter).isDirectory()) throw new Error("invalid counter directory");
+      }
+      for (let attempt = 0; attempt < 12; attempt++) {
+        if (attempt) await wait(5);
+        const markers = readdirSync(counter, { withFileTypes: true });
+        if (!markers.length) continue;
+        const [marker] = markers;
+        if (markers.length !== 1 || !marker.isDirectory() || !/^\d+$/.test(marker.name)) throw new Error("invalid counter");
+        const next = Math.max(floor, Number(marker.name)) + 1;
+        if (!Number.isSafeInteger(next)) throw new Error("counter exhausted");
+        const source = join(counter, marker.name);
+        try {
+          if (readdirSync(source).length) throw new Error("invalid counter contents");
+          renameSync(source, join(counter, String(next)));
+          return { instructionGeneration: next, instructionRefresh: randomUUID() };
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+        }
+      }
+      throw new Error("counter busy");
+    } catch (cause) {
+      throw new Error(`Cannot reserve a Cloud refresh in ${counter} (${(cause as Error).message}). Check the counter directory and retry.`, { cause });
+    }
+  }
+
   get(key: string, kind: RuleKind): Answer | null {
     const e = this.entries.get(key);
     if (!e) {
@@ -325,7 +356,7 @@ export class Cache {
     delete entry.verdictOrder;
     delete entry.otherColdVerdicts;
     const previous = this.entries.get(key);
-    if (previous?.attribution || previous?.instructionGeneration !== undefined) {
+    if (!entry.instructionRefresh && (previous?.attribution || previous?.instructionGeneration !== undefined)) {
       entry.instructionGeneration = generation(previous) + 1;
     }
     this.stage(key, entry);
