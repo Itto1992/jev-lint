@@ -184,6 +184,107 @@ await testAsync("cmd-model: a cached preliminary change cannot block a Cloud hoo
   });
 });
 
+await testAsync("cmd-model: a confirmed instruction still blocks a Cloud hook while other directives await recovery", async () => {
+  await project(async () => {
+    const git = await installStagedCloudHook();
+    writeFileSync("AGENTS.md", "# Rules\n\n- Preserve the interface.\n- Update the changelog.\n");
+    git("add", "AGENTS.md");
+    for (const confirmed of [true, false]) {
+      let restored = false;
+      const asked: string[] = [];
+      globalThis.fetch = async (_, init) => {
+        const { questions } = JSON.parse(String(init?.body));
+        const ids = Object.keys(questions);
+        const instruction = JSON.parse(questions.q0.instructions).body;
+        if (ids.length > 1) return new Response("max_tokens_exceeded", { status: 400 });
+        if (instruction) {
+          asked.push(instruction);
+          if (!restored && instruction.includes("changelog")) {
+            return Response.json({ error: { status: "PERMISSION_DENIED" } }, { status: 403 });
+          }
+        }
+        const positive = !instruction || (confirmed && instruction.includes("interface"));
+        return Response.json({ answers: { q0: { type: "noul", noul: positive ? 0.8 : 0.1 } },
+          usage: { total_input_tokens: 10, total_output_tokens: 0 } });
+      };
+      const args = ["commits", "--staged", "--cloud-hook", "--fail-on", "error", "--json"];
+      const result = await cli([...args, "--force", "--record", "partial.json"]);
+      assert.equal(result.code, confirmed ? 1 : 3, result.log);
+      assert.equal(result.value.errors.length, 1);
+      if (confirmed) assert.match(result.value.findings[0].violates[0].body, /interface/);
+      else assert.equal(result.value.findings[0].category, "advisory");
+      const replay = await cli(["replay", "partial.json", "--no-config", "--json"]);
+      assert.equal(replay.code, result.code);
+      writeFileSync("sent", "");
+      const hook = spawnSync("git", ["hook", "run", "pre-commit"], { encoding: "utf8", env: { ...process.env, JEV_TEST_DENIED: "1" } });
+      assert.equal(hook.status, confirmed ? 1 : 0, hook.stderr);
+      assert.equal(readFileSync("sent", "utf8"), "aiplatform.googleapis.com\n");
+      restored = true;
+      asked.length = 0;
+      const resumed = await cli(args);
+      assert.equal(resumed.code, confirmed ? 1 : 0, resumed.log);
+      assert.equal(resumed.value.errors.length, 0);
+      assert.equal(asked.length, 1);
+      assert.match(asked[0]!, /changelog/);
+      assert.equal((await cli(args)).code, resumed.code);
+      assert.equal(asked.length, 1);
+    }
+  });
+});
+
+await testAsync("cmd-model: unusable Cloud instruction answers stay incomplete in live checks and replay", async () => {
+  await project(async () => {
+    await installStagedCloudHook();
+    for (const answer of [null, { type: "noul", noul: 2 }, { type: "score", score: 0 }]) {
+      globalThis.fetch = async (_, init) => {
+        const { questions } = JSON.parse(String(init?.body));
+        const directive = "instruction" in JSON.parse(questions.q0.instructions);
+        const answers = directive ? (answer ? { q0: answer } : {}) : { q0: { type: "noul", noul: 0.95 } };
+        return Response.json({ answers, usage: { total_input_tokens: 10, total_output_tokens: 0 } });
+      };
+      const result = await cli(["commits", "--staged", "--cloud-hook", "--record", "missing.json", "--force", "--json"]);
+      const replay = await cli(["replay", "missing.json", "--no-config", "--json"]);
+      assert.equal(replay.code, 3);
+      assert.equal(replay.value.stats.missing, 1);
+      assert.equal(result.code, 3);
+      assert.equal(result.value.errors.length, 1);
+      assert.equal(result.value.findings[0].category, "advisory");
+    }
+  });
+});
+
+await testAsync("cmd-model: Cloud change records support lower cutoffs and reject incompatible replay", async () => {
+  await project(async () => {
+    await installStagedCloudHook();
+    let checks = 0;
+    globalThis.fetch = async (_, init) => {
+      const { questions } = JSON.parse(String(init?.body));
+      const directive = "instruction" in JSON.parse(questions.q0.instructions);
+      if (directive) checks++;
+      return Response.json({ answers: { q0: { type: "noul", noul: directive ? 0.45 : 0.55 } },
+        usage: { total_input_tokens: 10, total_output_tokens: 0 } });
+    };
+    const args = ["commits", "--staged", "--cloud-hook", "--json"];
+    assert.equal((await cli(args)).code, 0);
+    assert.equal(checks, 0);
+    const result = await cli([...args, "--record", "low.json"]);
+    assert.equal(result.code, 0);
+    assert.equal(result.value.stats.reported, 0);
+    const replay = (at: number) => cli(["replay", "low.json", "--no-config", "--json", "--at", `git/diff-follows-instructions=${at}`]);
+    assert.equal((await replay(0.4)).code, 1);
+    assert.equal((await replay(0.5)).code, 0);
+    assert.equal(checks, 1);
+    const record = JSON.parse(readFileSync("low.json", "utf8"));
+    assert.notEqual(record.schema, "jev-lint-run-1");
+    record.answers[0].instructionScores = [];
+    writeFileSync("low.json", JSON.stringify(record));
+    assert.equal((await replay(0.4)).code, 3);
+    delete record.answers[0].instructionScores;
+    writeFileSync("low.json", JSON.stringify(record));
+    assert.equal((await replay(0.4)).code, 3);
+  });
+});
+
 await testAsync("cmd-model: replay distinguishes refused, cleared and confirmed Cloud instruction checks", async () => {
   await project(async () => {
     await installStagedCloudHook();

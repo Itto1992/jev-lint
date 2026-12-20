@@ -43,7 +43,7 @@ import { statSync } from "node:fs";
 import { Ledger } from "./ledger.ts";
 import { ruleTextHash } from "./rules.ts";
 import { validInstructionScores } from "./questions.ts";
-import type { Answer, Batch, CacheEntry, Grouping, Question, Rule, RuleKind, StateArm, Subject } from "./types.ts";
+import type { Answer, Batch, CacheEntry, Grouping, InstructionScores, Question, Rule, RuleKind, StateArm, Subject } from "./types.ts";
 
 export interface StrictCacheScope { namespace: string; repository: string; endpoint: string; model: string; policyDigest?: string }
 
@@ -222,13 +222,13 @@ export class Cache {
     this.writes += 1;
   }
 
-  getAttribution(key: string, digest: string, count: number): number[] | null {
+  getAttribution(key: string, digest: string, count: number): InstructionScores | null {
     const proof = this.entries.get(key)?.attribution;
     if (proof?.digest !== digest || !validInstructionScores(proof.values) || proof.values.length !== count) return null;
     return proof.values;
   }
 
-  setAttribution(key: string, digest: string, values: number[]): void {
+  setAttribution(key: string, digest: string, values: InstructionScores): void {
     const entry = this.entries.get(key);
     if (!entry) return;
     const attribution = { digest, values };

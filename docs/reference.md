@@ -1344,18 +1344,22 @@ zero or cached as clean. Cached and recorded verdicts are also checked at the
 gate. An incomplete attribution follow-up keeps the original finding and
 reports an error; only a complete set of usable negative answers can retract it.
 
-For Google Cloud, the verdict cache also stores completed instruction checks.
-A later run applies the current threshold to those answers and requests any
-missing checks. If Google Cloud rejects the credential, each change finding
-still awaiting confirmation appears as a nonblocking advisory with recovery
-steps in `nextCheck`. Confirmed violations still count toward the threshold.
-Restore access and rerun to complete the checks. Use `--force`
-(`force: true` in JavaScript) to refresh all verdicts.
+For Google Cloud, the cache retains each answered instruction, even when
+a later request fails. One instruction at or above the cutoff confirms a
+reported change. Clearing it requires every instruction to score below the
+cutoff. An inconclusive change appears as an advisory with recovery steps
+in `nextCheck`. This also applies when an initial credential refusal on
+another provider prevents the instruction check. Restore access and rerun
+to complete the checks. Use `--force` (`force: true` in JavaScript) to
+refresh all verdicts.
 
-For Cloud change findings, `--record` includes the instruction scores.
-`replay` applies the selected threshold to those scores. If a change crosses
-the threshold and its instruction check was skipped or interrupted by a
-credential refusal, replay counts it as missing.
+When recording Cloud changes, `--record` (`recordInstructions: true` in
+JavaScript) also checks instructions for changes below the cutoff. This
+can add requests and lets `replay` score those changes at lower cutoffs
+offline. If a change crosses the selected cutoff, replay counts an
+inconclusive instruction check as missing. Records carrying instruction
+scores use `jev-lint-run-2`. Older readers reject these records. The current
+reader also accepts `jev-lint-run-1`.
 
 These checks do not detect an attacker-influenced answer that fits the schema.
 Reviewed content can contain instructions intended to manipulate the model;

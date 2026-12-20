@@ -1018,6 +1018,46 @@ await testAsync("run: a request-local proxy failure leaves later directive attri
   } finally { rmSync(cwd, { recursive: true, force: true }); }
 });
 
+await testAsync("run: an initial Jev refusal leaves a separate unconfirmed change nonblocking", async () => {
+  const { run } = await import("../src/run.ts");
+  const cwd = changeFixture();
+  try {
+    let checks = 0;
+    const client = new Jev({ apiKey: randomUUID(), fetch: async (_, init) => {
+      const questions: Record<string, Question> = JSON.parse(String(init?.body)).questions;
+      const q = Object.values(questions)[0]!;
+      if ("message" in q.instructions) {
+        await new Promise<void>(resolve => setImmediate(resolve));
+        return new Response(null, { status: 401 });
+      }
+      if (isDirectiveQuestion(q)) checks++;
+      return Response.json({ answers: Object.fromEntries(Object.keys(questions).map(id => [id, { type: "noul", noul: 0.95 }])) });
+    } });
+    const rules = [changeRule({ severity: "error" }), commitRule()];
+    const options = { cwd, client, rules, paths: [], commits: { range: "HEAD" }, cachePath: join(cwd, "verdicts"), concurrency: 2 };
+    const result = await run(options);
+    assert.equal(result.errors?.length, 1);
+    assert.match(result.errors![0].error, /401/);
+    assert.equal(checks, 0);
+    assert.equal(result.findings.length, 1);
+    assert.equal(blocks(result.findings, "error"), false);
+    assert.match(result.findings[0]!.nextCheck!, /instruction check is incomplete/);
+    assert.doesNotMatch(result.findings[0]!.nextCheck!, /Google Cloud/);
+    const { buildRecord } = await import("../src/run.ts");
+    const { cmdReplay } = await import("../src/cli/cmd-replay.ts");
+    const { parseArgs } = await import("../src/cli/args.ts");
+    const record = buildRecord(result, { arm: null, cutoffs: {}, unsureBelow: null });
+    const path = join(cwd, "run.json");
+    writeFileSync(path, JSON.stringify(record));
+    const opts = parseArgs([path, "--no-config", "--json"], { color: false });
+    assert.equal(cmdReplay(opts, () => {}, () => {}), 3);
+    const cached = await run(options);
+    assert.equal(cached.cachedCount, 1);
+    assert.equal(blocks(cached.findings, "error"), false);
+    assert.equal(checks, 0);
+  } finally { rmSync(cwd, { recursive: true, force: true }); }
+});
+
 await testAsync("run: a refusal still lets an empty instruction list retract a change finding", async () => {
   const { run } = await import("../src/run.ts");
   const cwd = tempRepo([{ message: "Add a module", files: { "AGENTS.md": "# Rules\n", "a.ts": "export const a = 1;\n" } }]);
@@ -1063,6 +1103,11 @@ await testAsync("run: Cloud replays complete instruction evidence at a new thres
       assert.deepEqual(warm.findings, first.findings);
       const raised = await run({ ...opts, cutoffs: { [rule.id]: 0.8 } });
       assert.equal(raised.stats.reported, 0);
+      assert.equal(raised.stats.missing, 0);
+      assert.equal(raised.errors?.length, 0);
+      assert.equal(raised.stats.subjects, 1);
+      assert.equal(raised.cachedCount, 1);
+      assert.equal(raised.all[0]?.value, first.all[0]?.value);
       assert.equal(checks, 1);
       assert.equal(verdicts, 1);
       await run({ ...opts, force: true });
@@ -1112,8 +1157,8 @@ await testAsync("run: independent attribution jobs can retract unrelated finding
       { cloud: false, body: denied, denyAt: 1, requests: 2, kept: 1, incomplete: 0 },
       { cloud: false, body: "Request blocked", denyAt: 1, requests: 2, kept: 1, incomplete: 0 },
       { cloud: true, body: denied, denyAt: 1, requests: 1, kept: 2, incomplete: 2 },
-      { cloud: true, body: "Request blocked", denyAt: 1, requests: 2, kept: 1, incomplete: 0 },
-      { cloud: true, body: "{}", denyAt: 1, requests: 2, kept: 1, incomplete: 0 },
+      { cloud: true, body: "Request blocked", denyAt: 1, requests: 2, kept: 1, incomplete: 1 },
+      { cloud: true, body: "{}", denyAt: 1, requests: 2, kept: 1, incomplete: 1 },
       { cloud: true, body: denied, denyAt: 2, requests: 2, kept: 2, incomplete: 1 },
     ]) {
       let verdicts = 0, pending = false, checks = 0;
