@@ -44,10 +44,11 @@ An ordinary hook in its place runs in API key mode.
 
 Before each Cloud command the hook checks the executable and its resolved
 path, the installed `jev-lint` manifest and `dist` files, the resolved
-`yaml` and `@ast-grep/cli` packages, and the root lockfiles. A change to
-these files stops Git with exit code 2. Stop hooks before replacing
-dependencies. After verifying an update, repeat `init` with
-`--cloud-hook --force` for each approved hook.
+`yaml` and `@ast-grep/cli` packages, and the root lockfiles. When install
+scripts are disabled, the hook also checks the platform-specific ast-grep
+binary and the files used to resolve it. A change to these files stops Git
+with exit code 2. Stop hooks before replacing dependencies. After verifying
+an update, repeat `init` with `--cloud-hook --force` for each approved hook.
 
 Approval records the files present at installation time. You are responsible
 for verifying dependency integrity and trusting the checkout, Node runtime

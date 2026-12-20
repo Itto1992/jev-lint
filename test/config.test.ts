@@ -1583,6 +1583,43 @@ for (const file of ["package.json", "dist/cli.js"]) {
   });
 }
 
+await testAsync("config: Cloud approval covers the native ast-grep and its resolver when install scripts are disabled", async () => {
+  const here = process.cwd(), dir = mkdtempSync(join(tmpdir(), "jev-native-"));
+  try {
+    process.chdir(dir);
+    execFileSync("git", ["init", "-q"]);
+    localCli();
+    const wrapper = "node_modules/jev-lint/node_modules/@ast-grep/cli";
+    const manifest = JSON.parse(readFileSync(new URL(import.meta.resolve("@ast-grep/cli/package.json")), "utf8"));
+    const target = Object.keys(manifest.optionalDependencies).find(name => name.startsWith(`@ast-grep/cli-${process.platform}-${process.arch}`));
+    assert.ok(target);
+    const platform = join("node_modules", target), libc = "node_modules/detect-libc";
+    const native = join(platform, process.platform === "win32" ? "ast-grep.exe" : "ast-grep");
+    const resolver = join(libc, "index.js");
+    mkdirSync(platform, { recursive: true });
+    mkdirSync(libc, { recursive: true });
+    writeFileSync(join(wrapper, "ast-grep"), '#!/usr/bin/env node\nrequire("./postinstall")\n');
+    writeFileSync(join(wrapper, "postinstall.js"), 'throw new Error("do not run the resolver during verification")');
+    writeFileSync(join(platform, "package.json"), JSON.stringify({ name: target }));
+    writeFileSync(join(libc, "package.json"), '{"name":"detect-libc","main":"index.js"}');
+    writeFileSync(resolver, 'throw new Error("do not load dependencies during verification")');
+    writeFileSync(native, "first", { mode: 0o755 });
+    const approve = () => runInit(["init", "--pre-commit", "--cloud-hook", "--force"]);
+    const hook = () => spawnSync("git", ["hook", "run", "pre-commit"], {
+      env: { ...process.env, JEV_LINT_GOOGLE_CLOUD_PROJECT: "lint-project" },
+    }).status;
+    for (const file of [native, resolver]) {
+      assert.equal((await approve()).code, 0);
+      assert.equal(hook(), 1);
+      writeFileSync(file, "changed");
+      assert.equal(hook(), 2);
+      rmSync(file);
+      assert.equal((await approve()).code, 2);
+      writeFileSync(file, "restored", { mode: 0o755 });
+    }
+  } finally { process.chdir(here); rmSync(dir, { recursive: true, force: true }); }
+});
+
 await testAsync("config: Cloud approval expires when the local CLI or its installed code changes", async () => {
   const here = process.cwd(), dir = realpathSync(mkdtempSync(join(tmpdir(), "jev-cli-approval-")));
   try {
