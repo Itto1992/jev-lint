@@ -30,7 +30,7 @@
  * answer a question -- so it belongs in review, next to the rules.
  */
 import { randomBytes } from "node:crypto";
-import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 export const LEDGER_SCHEMA = "jev-lint-ledger-1";
@@ -56,6 +56,7 @@ export class Ledger<V> {
   readonly loadErrors: string[] = [];
   /** The ledger files this instance read; compaction removes exactly these. */
   readonly sources: string[] = [];
+  private readonly missingDuringLoad: string[] = [];
   private readonly resolved = new Map<string, Resolved<V>>();
   private readonly pending = new Map<string, LedgerEntry<V>>();
 
@@ -75,7 +76,11 @@ export class Ledger<V> {
       const path = join(dir, name);
       let lines: string[];
       try { if (!statSync(path).isFile()) continue; lines = readFileSync(path, "utf8").split("\n"); }
-      catch { ledger.loadErrors.push(`${path}: unreadable; ignoring it`); continue; }
+      catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "ENOENT") ledger.missingDuringLoad.push(path);
+        ledger.loadErrors.push(`${path}: unreadable; ignoring it`);
+        continue;
+      }
       let header: Partial<LedgerHeader> | null = null;
       try { header = JSON.parse(lines[0]); } catch { /* reported below */ }
       if (!header || header.schema !== LEDGER_SCHEMA) {
@@ -172,9 +177,23 @@ export class Ledger<V> {
     const all = this.entries();
     const kept = all.filter((e) => !keep || keep.has(e.key));
     const removed = [...this.sources];
-    if (!removed.length && !this.pending.size) return { kept: 0, dropped: 0, removed: [], path: null };
-    const path = kept.length ? this.write(kept, { model, compacted: true }) : null;
-    for (const file of removed) rmSync(file, { force: true });
+    if (!removed.length && !this.pending.size && !this.missingDuringLoad.length) return { kept: 0, dropped: 0, removed: [], path: null };
+    mkdirSync(this.dir, { recursive: true });
+    const lock = join(this.dir, ".jev-lint-compact.lock");
+    try { mkdirSync(lock); }
+    catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+      throw new Error(`ledger compaction in progress (${lock}); retry after it finishes`);
+    }
+    let path: string | null;
+    try {
+      if (this.missingDuringLoad.some(file => !lstatSync(file, { throwIfNoEntry: false })) ||
+          removed.some(file => !statSync(file, { throwIfNoEntry: false })?.isFile())) {
+        throw new Error("ledger changed during or after loading; reload and retry compaction");
+      }
+      path = kept.length ? this.write(kept, { model, compacted: true }) : null;
+      for (const file of removed) rmSync(file);
+    } finally { rmdirSync(lock); }
     this.sources.length = 0; this.resolved.clear(); this.pending.clear();
     const name = path ? path.slice(this.dir.length + 1) : "";
     if (path) { this.sources.push(path); for (const e of kept) this.accept(e.key, { at: e.at, value: e.value, file: name }); }

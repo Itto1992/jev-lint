@@ -1556,6 +1556,12 @@ verdict cache loses only duplicates. Run it on the main branch: it removes
 only the files it read, and entries keep their time, so a branch that adds a
 file meanwhile still merges cleanly. `--dry-run` prints the counts.
 
+Compaction takes an exclusive lock in the ledger directory and checks
+that its input files still exist. If another compaction is running or has
+replaced those files, rerun the command when it finishes. After an
+interrupted run, remove the empty `.jev-lint-compact.lock` directory only
+after verifying that no compaction is running in that ledger.
+
 ## Upgrading from 0.9
 
 0.10 replaces the single-file stores with judgment ledgers.
