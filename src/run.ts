@@ -917,7 +917,7 @@ async function attributeFindings(
       const checks = directives.map((d, i) => buildDirectiveQuestion(d, `${subject.id}-a${i}`));
       if (cloud?.cache.path && subject.key && checks.length) {
         item.cacheKey = cloud.scope ? strictVerdictKey(batch, subject, cloud.scope) : subject.key;
-        item.digest = attributionDigest(cloud.model, batch, checks);
+        item.digest = attributionDigest(cloud.model, item.cacheKey, checks);
         const cached = !cloud.force && cloud.cache.getAttribution(item.cacheKey, item.digest, checks.length);
         if (cached) item.values = [...cached];
       }

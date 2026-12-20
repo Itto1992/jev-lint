@@ -53,8 +53,9 @@ export function strictVerdictKey(batch: Batch, subject: Subject, scope: StrictCa
     state: batch.state, payload: batch.questions, subject: subject.id })).digest("hex");
 }
 
-export function attributionDigest(model: string, batch: Batch, questions: Question[]): string {
-  return createHash("sha256").update(JSON.stringify(["jev-lint-instructions-1", model, batch.state, questions])).digest("hex");
+export function attributionDigest(model: string, verdict: string, questions: Question[]): string {
+  const checks = questions.map(({ instructions: { subject, ...instructions }, ...question }) => ({ ...question, instructions }));
+  return createHash("sha256").update(JSON.stringify(["jev-lint-instructions-2", model, verdict, checks])).digest("hex");
 }
 
 export const DEFAULT_CACHE_PATH = ".jev-lint/verdicts";

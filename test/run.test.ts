@@ -1160,6 +1160,32 @@ await testAsync("run: Cloud replay rechecks every repeated change under the inst
   }
 });
 
+await testAsync("run: Cloud keeps confirmed instructions when an unrelated change rule is added or reordered", async () => {
+  const { run } = await import("../src/run.ts");
+  const cwd = changeFixture();
+  try {
+    const a = changeRule({ id: "first", severity: "error" });
+    const b = changeRule({ id: "second", severity: "error" });
+    const prime = fakeClient(() => 0.9);
+    const denied = fakeClient(() => { throw new JevError("denied", { kind: "auth" }); });
+    prime.model = denied.model = "google-cloud:gemini-decision-2@lint-project";
+    const opts = { cwd, paths: [], commits: { range: "HEAD" }, cachePath: join(cwd, "cache") };
+    const original = await run({ ...opts, rules: [a], client: prime });
+    assert.ok(blocks(original.findings, "error"));
+    for (const rules of [[a, b], [b, a]]) {
+      const result = await run({ ...opts, rules, client: denied });
+      assert.ok(result.credentialRefused);
+      assert.equal(result.cachedCount, 1);
+      assert.ok(blocks(result.findings, "error"));
+      assert.deepEqual(result.findings, original.findings);
+    }
+    const changed = changeRule({ id: a.id, ask: "Does this diff break a test requirement?", severity: "error" });
+    const result = await run({ ...opts, rules: [changed], client: denied });
+    assert.equal(result.cachedCount, 0);
+    assert.equal(result.stats.missing, 1);
+  } finally { rmSync(cwd, { recursive: true, force: true }); }
+});
+
 function pauseRequests(client: ReturnType<typeof fakeClient>) {
   let start!: () => void, release!: () => void;
   const dispatched = new Promise<void>(resolve => { start = resolve; });
