@@ -442,12 +442,21 @@ export async function run({
   // evidence, and a better excerpt of them is a new question.
   const evidence = (s: Subject): string | null =>
     s.arm === "paired" ? (tests?.get(s.file) ?? []).map((t) => `${t.path}\u0000${t.code}`).join("\u0001") : null;
+  const cloud = isCloudModel(client?.model);
+  const verdictText = (s: Subject): string => {
+    if (!s.commit) return s.text;
+    if (cloud && s.instructions) {
+      const { files, stat, diff, truncated } = s.commit;
+      return JSON.stringify({ model: client?.model, files, stat, diff, truncated, instructions: s.instructions, policy: policy?.digest });
+    }
+    return policy ? JSON.stringify({ text: s.text, diff: s.commit.diff, policy: policy.digest }) : `${s.text}\u0000${s.commit.diff}`;
+  };
   const keyed = subjects.map((s) => ({
     ...s,
     key: strictCache ? JSON.stringify([s.rule.languageDir, s.rule.id, s.file, s.line, s.endLine, s.text, s.captured]) : verdictKey(
       s.rule,
       s.arm,
-      s.commit ? policy ? JSON.stringify({ text: s.text, diff: s.commit.diff, policy: policy.digest }) : `${s.text}\u0000${s.commit.diff}` : s.text,
+      verdictText(s),
       effectiveAxis(s),
       s.promoted ? (s.matchText ?? null) : null,
       contextKey(s, s.arm, evidence(s)),
@@ -465,14 +474,14 @@ export async function run({
     const hit = strictCache || force || !persistTo ? null : cache.get(s.key, s.rule.kind);
     if (hit) {
       results.push({ subject: s, answer: hit, cached: true });
-      continue;
+      if (!cloud || s.rule.subject !== "change") continue;
     }
     if (wanted.has(s.key!)) {
       wanted.get(s.key!)!.push(s);
       continue;
     }
     wanted.set(s.key!, [s]);
-    toAsk.push(s);
+    if (!hit) toAsk.push(s);
   }
 
   // Under `auto`, plan the remainder against the axis assignment that was
@@ -513,7 +522,6 @@ export async function run({
 
   const jev: AskClient = client ?? createLibraryClient({ apiKey, model, ...requestControls });
   const requests = requestSession(jev);
-  const cloud = isCloudModel(jev.model);
   const errors: RunError[] = [];
   let refusalReported = false;
   const reportFailure: ReportFailure = (batch, subjects, error, phase) => {
@@ -625,8 +633,8 @@ export async function run({
   if (gated.findings.length || forReplay.length) {
     const attribution = requests.refused || cloud ? () => requests : () => requestSession(jev);
     const changes = (cloud || requests.refused) && !scope && results.some(r => r.cached && r.subject.rule.subject === "change")
-      ? planFor(keyed.filter(s => s.rule.subject === "change")) : batches;
-    const evidence = cloud ? { model: jev.model, cache, scope, force } : null;
+      ? planFor((cloud ? [...wanted.values()].map(group => group[0]!) : keyed).filter(s => s.rule.subject === "change")) : batches;
+    const evidence = cloud ? { model: jev.model, cache, scope, force, wanted } : null;
     for (const candidates of [gated.findings, forReplay]) {
       if (candidates.length) await attributeFindings(candidates, changes, attribution, reportFailure, cutoffs, evidence);
     }
@@ -841,21 +849,24 @@ async function attributeFindings(
   sessionForJob: () => ReturnType<typeof requestSession>,
   report: ReportFailure,
   cutoffs: Record<string, number>,
-  cloud: { model: string; cache: Cache; scope: StrictCacheScope | null; force: boolean } | null,
+  cloud: {
+    model: string; cache: Cache; scope: StrictCacheScope | null; force: boolean;
+    wanted: ReadonlyMap<string, Subject[]>;
+  } | null,
 ): Promise<void> {
   const byIdentity = new Map<string, Finding>();
   for (const f of findings) byIdentity.set(findingIdentity(f), f);
 
   interface Asked {
     subject: Subject;
-    finding: Finding;
+    matches: Finding[];
     directives: Directive[];
     values: InstructionScores;
     cacheKey?: string;
     digest?: string;
   }
 
-  const apply = ({ subject, finding, directives, values }: Asked, skipped = false) => {
+  const applyTo = ({ subject, directives, values }: Asked, finding: Finding, skipped: boolean) => {
     if (cloud || finding.instructionScores !== undefined) finding.instructionScores = values;
     if (!finding.reported) return;
     const at = cutoffFor(subject.rule, cutoffs);
@@ -878,15 +889,20 @@ async function attributeFindings(
     }
   };
 
+  const apply = (item: Asked, skipped = false) => {
+    for (const finding of item.matches) applyTo(item, finding, skipped);
+  };
+
   const jobs: Array<{ batch: Batch; asked: Asked[] }> = [];
   for (const batch of batches) {
     const asked: Asked[] = [];
     for (const subject of batch.subjects) {
       if (subject.rule.subject !== "change" || !subject.instructions) continue;
-      const finding = byIdentity.get(identify(subject));
-      if (!finding) continue;
+      const twins = cloud?.wanted.get(subject.key!) ?? [subject];
+      const matches = twins.map(s => byIdentity.get(identify(s))).filter(f => f !== undefined);
+      if (!matches.length) continue;
       const directives = splitDirectives(subject.instructions.docs);
-      asked.push({ subject, finding, directives, values: directives.map(() => null) });
+      asked.push({ subject, matches, directives, values: directives.map(() => null) });
     }
     if (asked.length > 0) jobs.push({ batch, asked });
   }

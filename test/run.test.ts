@@ -1115,6 +1115,51 @@ await testAsync("run: Cloud keeps a confirmed instruction when the next page exh
   } finally { restore(); rmSync(cwd, { recursive: true, force: true }); }
 });
 
+await testAsync("run: Cloud replay rechecks every repeated change under the instructions in force at that commit", async () => {
+  const { run, buildRecord } = await import("../src/run.ts");
+  const { cmdReplay } = await import("../src/cli/cmd-replay.ts");
+  const { parseArgs } = await import("../src/cli/args.ts");
+  for (const revised of [false, true]) {
+    const original = { "AGENTS.md": "Keep the changelog updated.\n", "a.ts": "export const a = 0;\n" };
+    const update = { "a.ts": "export const a = 1;\n" };
+    const cwd = tempRepo([
+      { message: "Initial", files: original },
+      { message: "Update", files: update },
+      { message: "Revert", files: revised ? { ...original, "AGENTS.md": "Preserve the public API.\n" } : original },
+      { message: "Reapply", files: update },
+    ]);
+    try {
+      const client = fakeClient(q => String(q.body).includes("public API") ? 0.1 : 0.6);
+      client.model = "google-cloud:gemini-decision-2@lint-project";
+      const rule = changeRule({ severity: "error", at: 0.8 });
+      const opts = { cwd, rules: [rule], paths: [], commits: { range: "HEAD~3..HEAD" },
+        cachePath: join(cwd, "verdicts"), recordInstructions: true, client };
+      const cold = await run(opts);
+      assert.equal(cold.stats.subjects, 3);
+      assert.equal(cold.stats.reported, 0);
+      assert.equal(cold.errors?.length, 0);
+      const path = join(cwd, "record.json");
+      writeFileSync(path, JSON.stringify(buildRecord(cold, { arm: null, cutoffs: {}, unsureBelow: null })));
+      const args = parseArgs([path, "--json", "--at", `${rule.id}=0.5`], { color: false });
+      let json = "";
+      assert.equal(cmdReplay(args, s => { json += s; }, () => {}), 1);
+      const replay = JSON.parse(json);
+      assert.equal(replay.stats.missing, 0);
+      assert.equal(replay.stats.reported, revised ? 1 : 3);
+      const count = revised ? 3 : 2;
+      assert.equal(client.asked.length, 2 * count);
+      const warm = await run({ ...opts, cutoffs: { [rule.id]: 0.5 } });
+      assert.equal(warm.stats.reported, replay.stats.reported);
+      assert.equal(warm.cachedCount, 3);
+      assert.equal(client.asked.length, 2 * count);
+      const fresh = await run({ ...opts, force: true, cutoffs: { [rule.id]: 0.5 } });
+      assert.equal(fresh.stats.reported, replay.stats.reported);
+      assert.ok(fresh.findings.every(f => f.violates?.length === 1));
+      assert.equal(client.asked.length, 4 * count);
+    } finally { rmSync(cwd, { recursive: true, force: true }); }
+  }
+});
+
 await testAsync("run: Cloud replays complete instruction evidence at a new threshold without another request", async () => {
   const { run } = await import("../src/run.ts");
   const cwd = changeFixture();
