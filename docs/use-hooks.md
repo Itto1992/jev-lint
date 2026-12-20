@@ -330,9 +330,9 @@ fi
 ```
 
 If Google Cloud rejects the credential during staged code review, the
-installed Cloud pre-commit hook skips the staged-change review. It still
-blocks on findings at or above the threshold. Other request failures let
-the second check run.
+installed Cloud pre-commit hook checks the staged change using cached
+verdicts only. Findings at or above the threshold still block the commit.
+Other request failures let the second check use live requests.
 
 The output still says `N without a verdict`, and that line is never noise:
 it is how you know the run had nothing to say rather than nothing to

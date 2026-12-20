@@ -53,10 +53,11 @@ export class Gemini extends Jev {
         body: JSON.stringify(requestBody(model, original.state, original.questions)),
       });
       if (response.status === 401 && auth) {
-        void response.body?.cancel().catch(() => {});
+        const kind = auth.isCurrent?.() === false ? "other" : "auth";
         const Refusal = auth.invalidate ? RejectedAdcToken : JevError;
         auth.invalidate?.();
-        throw new Refusal("Google Cloud HTTP 401: check credentials", { kind: "auth", status: 401 });
+        void response.body?.cancel().catch(() => {});
+        throw new Refusal("Google Cloud HTTP 401: check credentials", { kind, status: 401 });
       }
       if (response.status === 403 && auth?.isCurrent) this.currentCredential.set(response, auth.isCurrent);
       if (!response.ok) return response;

@@ -1,5 +1,5 @@
 import type { AskClient, JevOptions } from "./jev.ts";
-import { createLibraryClient, scanSession } from "./model.ts";
+import { cloudScanRefused, createLibraryClient, scanSession } from "./model.ts";
 import type { ChoiceQuestion } from "./types.ts";
 import { planRelations, relationState, type RelationPlanOptions } from "./relation-plan.ts";
 import { parseRelationInput, readRelationJudgment, relationDigest, type RelationInput, type RelationCandidate, type RelationReport, type RelationJudgment } from "./relation-contract.ts";
@@ -49,5 +49,5 @@ export async function scanRelations(raw: RelationInput, options: RelationsOption
       judgment, claimJudgment, resolution: resolution(input, relation, judgment, claimJudgment), evidence, contextHash });
   }
   return assembleReport(input, plan, candidates, client.servedModel,
-    { requests: Math.max(0, client.spent.calls - before.calls), inputTokens: Math.max(0, client.spent.inputTokens - before.inputTokens), usd: Math.max(0, client.spent.usd - before.usd) }, errors, relationDigest(questionSet(question)));
+    { requests: Math.max(0, client.spent.calls - before.calls), inputTokens: Math.max(0, client.spent.inputTokens - before.inputTokens), usd: Math.max(0, client.spent.usd - before.usd) }, errors, relationDigest(questionSet(question)), cloudScanRefused(client));
 }

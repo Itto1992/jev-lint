@@ -137,6 +137,37 @@ await testAsync("cmd-model: installed Cloud hooks run the local CLI only for the
   });
 });
 
+await testAsync("cmd-model: a Cloud refusal keeps cached blocking staged changes without new submissions", async () => {
+  await project(async () => {
+    stubAdc();
+    const git = hookProject();
+    git("add", "AGENTS.md");
+    writeFileSync(".jev-lint.yaml", `model: ${cloudModel}\nrules: { typescript/fn-name-promises: on, git/diff-follows-instructions: { severity: error } }\n`);
+    writeFileSync("node_modules/.bin/jev-lint", `#!/bin/sh\nexec "${process.execPath}" --experimental-strip-types hook.mjs "$@"\n`, { mode: 0o755 });
+    assert.equal((await cli(["init", "--pre-commit", "--cloud-hook", "--json"])).code, 0);
+    globalThis.fetch = async (_, init) => {
+      const { questions } = JSON.parse(String(init?.body));
+      const answers = Object.fromEntries(Object.keys(questions).map(k => [k, { type: "noul", noul: 0.95 }]));
+      return Response.json({ answers, usage: { total_input_tokens: 10, total_output_tokens: 0 } });
+    };
+    const seed = await cli(["commits", "--staged", "--cloud-hook", "--fail-on", "error", "--json"]);
+    assert.equal(seed.code, 1, seed.log);
+    for (const cached of [true, false]) {
+      if (!cached) {
+        writeFileSync("src/c.ts", "export function square(n: number) { return n ** 2; }\n");
+        git("add", "src/c.ts");
+      }
+      writeFileSync("sent", "");
+      writeFileSync("calls", "");
+      const result = spawnSync("git", ["hook", "run", "pre-commit"], { encoding: "utf8", env: { ...process.env, JEV_TEST_DENIED: "1" } });
+      assert.equal(result.status, cached ? 1 : 0, result.stderr);
+      if (cached) assert.match(result.stdout + result.stderr, /diff-follows-instructions/);
+      assert.equal(readFileSync("sent", "utf8"), "aiplatform.googleapis.com\n");
+      assert.equal(readFileSync("calls", "utf8"), "called\n");
+    }
+  });
+});
+
 await testAsync("cmd-model: Cloud hooks report unreadable or ambiguous settings when the model is unknown", async () => {
   await project(async requests => {
     stubAdc();
@@ -664,6 +695,40 @@ await testAsync("cmd-model: a delayed refusal for superseded ADC leaves queued w
       assert.ok((await next).answers?.n);
       assert.equal(renewed, 2);
     }
+  });
+});
+
+await testAsync("cmd-model: a late 401 on the last ADC attempt leaves the replacement available", async () => {
+  await project(async () => {
+    const first = stubAdc(), second = randomUUID(), third = randomUUID();
+    let waiting!: () => void, release!: () => void, delayed = false, accepted = 0;
+    const retry = new Promise<void>(resolve => { waiting = resolve; });
+    const reply = new Promise<void>(resolve => { release = resolve; });
+    const client = new Gemini({ cloudProject: "lint-project", model: "gemini-decision-2",
+      fetch: async (_, init) => {
+        const header = new Headers(init?.headers).get("authorization");
+        if (header === `Bearer ${first}`) process.env.JEV_TEST_GOOGLE_KEY = second;
+        else if (header === `Bearer ${second}`) {
+          if (!delayed) { delayed = true; waiting(); await reply; }
+          else process.env.JEV_TEST_GOOGLE_KEY = third;
+        } else if (header === `Bearer ${third}`) {
+          accepted++;
+          return cleanBatch();
+        } else throw new Error("unexpected authorization");
+        return new Response(null, { status: 401 });
+      },
+    });
+    const session = requestSession(client);
+    const ask = () => session.askSplitting({}, { n: { type: "noul", instructions: {}, criteria: { true: "yes", false: "no" } } });
+    const pending = ask();
+    await retry;
+    assert.ok((await ask()).answers?.n);
+    release();
+    await assert.rejects(pending, /401/);
+    assert.equal(session.refused, false);
+    assert.ok((await ask()).answers?.n);
+    assert.equal(accepted, 2);
+    assert.equal(readFileSync("calls", "utf8").trim().split("\n").length, 3);
   });
 });
 

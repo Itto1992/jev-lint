@@ -9,12 +9,12 @@ import { existsSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { DEFAULT_CACHE_PATH, OLD_CACHE_PATH } from "../cache.ts";
 import { CLOUD_ACCESS_TOKEN_ENV, isCloudModel } from "../google-cloud.ts";
-import { applyConfig, findConfig, loadConfig, precommitRules, resolveModelSelection, type Config, type LoadedConfig, type ModelSelection } from "../config.ts";
+import { CLOUD_HOOK_CACHE_ONLY, applyConfig, findConfig, loadConfig, precommitRules, resolveModelSelection, type Config, type LoadedConfig, type ModelSelection } from "../config.ts";
 import type { Log, Options } from "./args.ts";
 import { selectForRun, type Selection } from "./select.ts";
 import { createModelClient, modelCachePath, modelSpec, type ModelSpec } from "../model.ts";
 import { FREE_DECIDER, OPENROUTER_JEV } from "../openrouter.ts";
-import { API_KEY_VARS, fromEnv, type AskClient, type JevOptions } from "../jev.ts";
+import { API_KEY_VARS, JevError, fromEnv, type AskClient, type JevOptions } from "../jev.ts";
 import { describeMigration, legacyCacheDir, legacyCacheFileFor, migrateLegacyFile } from "../legacy-ledger.ts";
 
 /**
@@ -57,8 +57,10 @@ export function gitHookMode(opts: Options): HookMode {
   return process.env.GIT_PREFIX === undefined ? null : "ambiguous";
 }
 
-export function installedCloudReview(opts: Options): boolean {
-  return opts.cloudHook && opts.staged && process.env.JEV_LINT_CLOUD_HOOK === "1";
+export function stagedCloudMode(opts: Options) {
+  if (!opts.cloudHook || !opts.staged || !isCloudModel(opts.model)) return null;
+  const mode = process.env.JEV_LINT_CLOUD_HOOK;
+  return mode === "1" ? "live" : mode === CLOUD_HOOK_CACHE_ONLY ? mode : null;
 }
 
 function skipHookForModel(mode: HookMode, opts: Options): boolean {
@@ -204,6 +206,10 @@ export function automaticStarterOptions(opts: Options): Options {
 
 export function configuredClient(opts: Options, request: Omit<JevOptions, "model" | "baseUrl"> = {}): AskClient {
   const apiKey = opts.apiKeyEnv ? fromEnv([opts.apiKeyEnv]) : null;
+  if (stagedCloudMode(opts) === CLOUD_HOOK_CACHE_ONLY) {
+    const error = new JevError("Google Cloud rejected the credential during code review; using cached verdicts only", { kind: "auth" });
+    request = { ...request, signal: AbortSignal.abort(error) };
+  }
   return createModelClient({ apiKey, ...request, model: opts.model, baseUrl: opts.baseUrl });
 }
 

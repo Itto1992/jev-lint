@@ -161,6 +161,36 @@ await testAsync("jev: a refusal releases a pending preparation that ignores its 
   assert.ok(result instanceof JevError && result.status === 401);
 });
 
+await testAsync("jev: a proxy refusal stops retries during backoff and renewed approval", async () => {
+  for (const status of [503, 429]) for (const waiting of ["backoff", "consent"]) {
+    const controller = new AbortController();
+    let ready!: () => void, sends = 0;
+    const queued = new Promise<void>(resolve => { ready = resolve; });
+    const session = requestSession(new Jev({
+      apiKey: randomUUID(), baseUrl: "https://proxy.example.org", signal: controller.signal,
+      beforeSend: async ({ request }) => {
+        if (waiting === "consent" && request === 2) { ready(); await new Promise<void>(() => {}); }
+      },
+      fetch: async () => {
+        if (++sends > 1) return new Response(null, { status: 401 });
+        if (waiting === "backoff") setImmediate(ready);
+        return new Response(null, { status, headers: { "retry-after": waiting === "backoff" ? "60" : "0" } });
+      },
+    }));
+    const pending = session.askSplitting({}, request).catch(error => error);
+    await queued;
+    const timeout = setTimeout(() => controller.abort(), 2000);
+    try {
+      await assert.rejects(session.askSplitting({}, request), /401/);
+      const failure = await pending;
+      assert.ok(!controller.signal.aborted, `still waiting for ${waiting}`);
+      assert.ok(failure instanceof JevError);
+      if (waiting === "backoff") assert.equal(failure.status, status);
+      assert.equal(sends, 2);
+    } finally { clearTimeout(timeout); }
+  }
+});
+
 await testAsync("jev: a refusal interrupts retry waits with the same error", async () => {
   for (const status of [429, 503]) {
     const controller = new AbortController();

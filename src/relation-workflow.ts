@@ -56,6 +56,7 @@ async function runWorkflow(raw: RelationInput, options: RelationWorkflowOptions,
     const report = await scan(input);
     rounds.push({ input: structuredClone(input), report, added });
     for (const key of ["requests", "inputTokens", "usd"] as const) usage[key] += report.usage[key];
+    if (report.credentialRefused) { stopReason = "request-failed"; break; }
     const needing = report.candidates.filter((c) => c.judgment?.choice === "insufficient_context" && c.claimJudgment?.choice === "supports").map((c) => c.relationId);
     if (!needing.length) { stopReason = report.errors.length ? "request-failed" : "answered"; break; }
     if (round >= maxRounds) { stopReason = "round-budget"; break; }
