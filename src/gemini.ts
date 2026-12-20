@@ -82,6 +82,7 @@ export class Gemini extends Jev {
   }
   override get endpointIdentity(): string { return this.endpoint; }
   override get usd(): number { return this.estimateUsd(this.inputTokens); }
+  protected override get customJevProxy(): boolean { return false; }
   protected override forbiddenKind(response: Response, body: string | null, challenged: boolean): JevErrorKind {
     if (this.currentCredential.get(response)?.() === false) return "other";
     if (challenged || !this.cloudProject) return "auth";
