@@ -62,6 +62,7 @@ export interface Options {
   preCommit: boolean;
   prePush: boolean;
   cloudHook: boolean;
+  revokeCloudHook: boolean;
   file: string | null;
   squash: boolean;
   message: string | null;
@@ -168,6 +169,7 @@ options:
       --introspect        init: use Jev's starter recommendations; --dry-run only plans
       --cloud-hook        init: use the local CLI for Google Cloud with --pre-commit or --pre-push
                           review, commits, run with a Git rule: enable Google Cloud in a hook
+      --revoke-cloud-hook init: remove local Cloud approval for future --pre-commit or --pre-push runs
       --explain-scope     explain file eligibility and exclusions without matching or model requests
       --artifact <path>   baseline/report: a scan or relation wire artifact
       --baseline <path>   accepted-findings ledger, separate from verdict caches and eval baselines
@@ -333,6 +335,7 @@ export function parseArgs(argv: string[], { color }: { color: boolean }): Option
     preCommit: false,
     prePush: false,
     cloudHook: false,
+    revokeCloudHook: false,
     file: null,
     squash: false,
     message: null,
@@ -474,6 +477,9 @@ export function parseArgs(argv: string[], { color }: { color: boolean }): Option
         break;
       case "--pre-commit":
         opts.preCommit = true;
+        break;
+      case "--revoke-cloud-hook":
+        opts.revokeCloudHook = true;
         break;
       case "--cloud-hook":
         opts.cloudHook = true;

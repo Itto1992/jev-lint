@@ -870,7 +870,7 @@ await testAsync("config: a failed run marker permits ordinary review but blocks 
   } finally { process.chdir(here); rmSync(dir, { recursive: true, force: true }); }
 });
 
-await testAsync("config: Cloud hooks exclude updates from approval through the last review", async () => {
+await testAsync("config: active hooks block replacement and check for revoked approval before Cloud dispatch", async () => {
   const here = process.cwd(), dir = realpathSync(mkdtempSync(join(tmpdir(), "jev-active hook-")));
   try {
     process.chdir(dir);
@@ -907,6 +907,12 @@ command -p cmp "$@"
     const overlapping = run();
     assert.equal(overlapping.status, 1);
     assert.equal(readFileSync("overwrite", "utf8").trim(), "2");
+    writeFileSync("cmp", `#!/bin/sh
+command -p cmp "$@" || exit 1
+"${process.execPath}" --experimental-strip-types "${join(here, "src/cli.ts")}" init --pre-commit --revoke-cloud-hook > /dev/null
+`);
+    assert.equal(run().status, 0, "a grant withdrawn before dispatch must prevent the review");
+    assert.equal(existsSync(".git/jev-lint-cloud-pre-commit"), false);
     assert.equal((await runInit(["init", "--pre-commit", "--force"])).code, 0);
   } finally { process.chdir(here); rmSync(dir, { recursive: true, force: true }); }
 });
@@ -1036,6 +1042,46 @@ await testAsync("config: an edited generated Cloud hook skips without sending th
   } finally { process.chdir(here); rmSync(dir, { recursive: true, force: true }); }
 });
 
+await testAsync("config: Cloud revocation works independently of hook repair and active reviews", async () => {
+  const here = process.cwd(), dir = mkdtempSync(join(tmpdir(), "jev-grant-only-"));
+  try {
+    process.chdir(dir);
+    execFileSync("git", ["init", "-q"]);
+    const grant = ".git/jev-lint-cloud-pre-commit";
+    const revoke = ["init", "--pre-commit", "--revoke-cloud-hook"];
+    assert.equal((await runInit(["init", "--pre-commit", "--cloud-hook"])).code, 0);
+    assert.equal((await runInit(["init", "--pre-push", "--cloud-hook"])).code, 0);
+    for (const flags of [["--force"], ["--cloud-hook"], ["--pre-push"], ["--dry-run"]]) {
+      assert.equal((await runInit([...revoke, ...flags])).code, 2);
+    }
+    assert.equal((await runInit(["init", "--revoke-cloud-hook"])).code, 2);
+    assert.equal((await runInit(["review", "--pre-commit", "--revoke-cloud-hook"])).code, 2);
+    assert.ok(existsSync(grant));
+    fs.renameSync(".jev-lint", "saved");
+    writeFileSync(".jev-lint", "worktree unavailable");
+    writeFileSync(grant + ".lock", "installing");
+    assert.equal((await runInit(revoke)).code, 2);
+    assert.ok(existsSync(grant));
+    rmSync(grant + ".lock");
+    mkdirSync(grant + ".run.456");
+    const result = await runInit([...revoke, "--json"]);
+    assert.equal(result.code, 0, result.log);
+    assert.deepEqual(JSON.parse(result.out), { hook: "pre-commit", revoked: true });
+    assert.equal(existsSync(grant), false);
+    assert.ok(existsSync(grant + ".run.456"));
+    assert.ok(existsSync(".git/jev-lint-cloud-pre-push"));
+    assert.equal(readFileSync(".jev-lint", "utf8"), "worktree unavailable");
+    assert.equal((await runInit(revoke)).code, 0);
+    rmSync(".jev-lint");
+    fs.renameSync("saved", ".jev-lint");
+    assert.equal(readFileSync(".jev-lint/hooks/pre-commit", "utf8"), initialHook(true));
+    const run = spawnSync("git", ["hook", "run", "pre-commit"], {
+      env: { ...process.env, JEV_LINT_GOOGLE_CLOUD_PROJECT: "lint-project", JEV_LINT_CLOUD_HOOK: "1" },
+    });
+    assert.equal(run.status, 0, run.stderr.toString());
+  } finally { process.chdir(here); rmSync(dir, { recursive: true, force: true }); }
+});
+
 await testAsync("config: worktree markers and unrelated Git metadata cannot block Cloud revocation", async () => {
   const here = process.cwd(), dir = mkdtempSync(join(tmpdir(), "jev-hook-marker-"));
   try {
@@ -1045,15 +1091,23 @@ await testAsync("config: worktree markers and unrelated Git metadata cannot bloc
     const grant = ".git/jev-lint-cloud-pre-commit";
     mkdirSync(grant + ".run.backup");
     mkdirSync(".jev-lint/hooks/pre-commit.run.123");
-    mkdirSync(".jev-lint/hooks/.pre-commit.lock");
     writeFileSync(grant + ".run.123", "unrelated");
-    const result = await runInit(["init", "--pre-commit", "--force"]);
+    const reinstall = () => runInit(["init", "--pre-commit", "--force"]);
+    assert.equal((await reinstall()).code, 2);
+    assert.equal(readFileSync(".jev-lint/hooks/pre-commit", "utf8"), initialHook(true));
+    assert.ok(existsSync(grant));
+    mkdirSync(".jev-lint/hooks/.pre-commit.lock");
+    const result = await runInit(["init", "--pre-commit", "--revoke-cloud-hook"]);
     assert.equal(result.code, 0, result.log);
     assert.equal(existsSync(grant), false);
     assert.equal(readFileSync(grant + ".run.123", "utf8"), "unrelated");
     assert.ok(existsSync(grant + ".run.backup"));
     assert.ok(existsSync(".jev-lint/hooks/pre-commit.run.123"));
     assert.ok(existsSync(".jev-lint/hooks/.pre-commit.lock"));
+    fs.rmdirSync(".jev-lint/hooks/.pre-commit.lock");
+    assert.equal((await reinstall()).code, 2);
+    fs.rmdirSync(".jev-lint/hooks/pre-commit.run.123");
+    assert.equal((await reinstall()).code, 0);
   } finally { process.chdir(here); rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -1149,6 +1203,9 @@ await testAsync("config: failed Cloud revocation keeps the approved review activ
       const result = await revoke();
       assert.equal(result.code, 2);
       assert.match(result.log, /revocation denied/);
+      const only = await runInit(["init", "--pre-commit", "--revoke-cloud-hook"]);
+      assert.equal(only.code, 2);
+      assert.match(only.log, /revocation denied/);
     } finally { failure.mock.restore(); syncBuiltinESMExports(); }
     assert.equal(run(), 1);
     const rename = fs.renameSync;
@@ -1448,6 +1505,50 @@ await testAsync("config: a custom ordinary launcher isolates restored bodies fro
       env: { ...process.env, JEV_LINT_GOOGLE_CLOUD_PROJECT: "lint-project", JEV_LINT_GOOGLE_ACCESS_TOKEN: randomUUID(), JEV_LINT_CLOUD_HOOK: "1" },
     });
     assert.equal(run.status, 1);
+  } finally { process.chdir(here); rmSync(dir, { recursive: true, force: true }); }
+});
+
+await testAsync("config: a shared custom line preserves both checkouts' independent review modes", async () => {
+  const here = process.cwd(), dir = realpathSync(mkdtempSync(join(tmpdir(), "jev custom shared ")));
+  try {
+    const first = join(dir, "first"), second = join(dir, "second"), hooks = join(dir, "shared hooks");
+    mkdirSync(hooks);
+    for (const cwd of [first, second]) {
+      const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.org", ...args], { cwd, stdio: "pipe" });
+      execFileSync("git", ["init", "-q", cwd]);
+      git("commit", "--allow-empty", "-qm", "Initial");
+      git("branch", "base");
+      git("branch", "--set-upstream-to=base");
+      git("config", "core.hooksPath", hooks);
+    }
+    mkdirSync(join(first, "node_modules/.bin"), { recursive: true });
+    writeFileSync(join(first, "node_modules/.bin/jev-lint"), '#!/bin/sh\n[ "$JEV_LINT_CLOUD_HOOK" = 1 ] || exit 2\nexit 1\n', { mode: 0o755 });
+    writeFileSync(join(dir, "npx"), '#!/bin/sh\n[ -z "$JEV_LINT_GOOGLE_CLOUD_PROJECT$JEV_LINT_CLOUD_HOOK" ] || exit 2\nexit 1\n', { mode: 0o755 });
+    for (const hook of ["pre-commit", "pre-push"]) {
+      const path = join(hooks, hook);
+      writeFileSync(path, "#!/bin/sh\ntrue\n", { mode: 0o755 });
+      const install = async (cwd: string, ...flags: string[]) => {
+        process.chdir(cwd);
+        const result = await runInit(["init", "--" + hook, ...flags]);
+        assert.equal(result.code, 0, result.log);
+        const line = result.out.split("\n").find(line => line.includes("/.jev-lint/hooks/") && line.startsWith("  "));
+        assert.ok(line);
+        return line;
+      };
+      const ordinary = await install(second);
+      const cloud = await install(first, "--cloud-hook");
+      const run = (cwd: string) => spawnSync("git", ["hook", "run", hook], {
+        cwd, env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, JEV_LINT_GOOGLE_CLOUD_PROJECT: "lint-project", TYPESAFE_API_KEY: randomUUID() },
+      }).status;
+      for (const line of [cloud, ordinary]) {
+        writeFileSync(path, `#!/bin/sh\n${line}\ntrue\n`);
+        assert.equal(run(second), 1, "a sibling's ordinary finding must still block Git");
+        assert.equal(run(first), 1, "the local approval must enable the Cloud finding");
+      }
+      assert.equal((await runInit(["init", "--" + hook, "--revoke-cloud-hook"])).code, 0);
+      assert.equal(run(first), 0);
+      assert.equal(run(second), 1);
+    }
   } finally { process.chdir(here); rmSync(dir, { recursive: true, force: true }); }
 });
 

@@ -187,7 +187,11 @@ await testAsync("jev: a broken server error can recover on the next request", as
 await testAsync("jev: a broken response keeps the refusal status and cause with a redacted message", async () => {
   for (const status of [401, 403]) {
     const cause = new Error("private response detail");
-    const client = new Jev({ apiKey: "fixture", fetch: async () => broken(status, cause) });
+    const client = new Jev({ apiKey: randomUUID(), fetch: async () => {
+      const failed = broken(status, cause);
+      if (status === 403) failed.headers.set("content-type", "application/json");
+      return failed;
+    } });
     await assert.rejects(client.ask({}, request),
       (error: unknown) => error instanceof JevError && error.kind === "auth" && error.status === status
         && error.cause === cause && !error.message.includes(cause.message) && !JSON.stringify(error).includes(cause.message));
@@ -195,13 +199,16 @@ await testAsync("jev: a broken response keeps the refusal status and cause with 
   }
 });
 
-await testAsync("jev: an unreadable HTML 403 affects only the blocked request", async () => {
-  for (const [status, type, refused] of [[403, "Text/HTML; charset=UTF-8", false], [403, "application/json", true], [401, "text/html", true]] as const) {
+await testAsync("jev: an unreadable 403 stops other requests only with a JSON API response", async () => {
+  for (const [status, type, refused] of [
+    [403, undefined, false], [403, "text/plain", false], [403, "Text/HTML; charset=UTF-8", false],
+    [403, "Application/JSON; charset=utf-8", true], [401, "text/html", true],
+  ] as const) {
     let sent = 0;
     const session = requestSession(new Jev({ apiKey: randomUUID(), fetch: async () => {
       if (++sent > 1) return Response.json({ answers: { q: { type: "noul", noul: 0.5 } } });
       const failed = broken(status, new Error());
-      failed.headers.set("content-type", type);
+      if (type) failed.headers.set("content-type", type);
       return failed;
     } }));
     await assert.rejects(session.askSplitting({}, request), (e: unknown) => e instanceof JevError && e.status === status);
@@ -246,7 +253,7 @@ await testAsync("jev: a stalled response body is still subject to the request ti
           controller.error(init!.signal!.reason);
         }, { once: true });
       },
-    }), { status: 403 }) });
+    }), { status: 403, headers: { "content-type": "application/json" } }) });
   await assert.rejects(client.ask({}, { q: { type: "noul", instructions: {}, criteria: { true: "yes", false: "no" } } }),
     (error: unknown) => error instanceof JevError && error.kind === "auth" && error.status === 403);
   assert.ok(aborted);

@@ -57,6 +57,10 @@ export async function main(argv: string[], deps: Deps = {}): Promise<number> {
   const client = deps.client ?? null;
   const installingHook = command === "init" && (opts.preCommit || opts.prePush);
   const directHook = command === "review" || command === "commits";
+  if (opts.revokeCloudHook && (!installingHook || (opts.preCommit && opts.prePush) || opts.cloudHook || opts.force || opts.dryRun)) {
+    log("use init --pre-commit or init --pre-push with --revoke-cloud-hook alone, without --cloud-hook, --force or --dry-run");
+    return 2;
+  }
   if (opts.cloudHook && !installingHook && !directHook && command !== "run") {
     log("--cloud-hook requires init --pre-commit, init --pre-push, review, commits or run with a Git rule");
     return 2;

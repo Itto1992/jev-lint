@@ -41,8 +41,19 @@ edits before regenerating and approving the script with
 An ordinary hook in its place runs in API key mode.
 
 Repositories sharing a hooks directory and linked worktrees keep separate
-permissions. Reinstalling a hook without `--cloud-hook` and with `--force`
-revokes its permission in the current worktree.
+permissions. To remove approval for future runs of one hook, run the
+corresponding command in that worktree.
+
+```sh
+./node_modules/.bin/jev-lint init --pre-commit --revoke-cloud-hook
+./node_modules/.bin/jev-lint init --pre-push --revoke-cloud-hook
+```
+
+This only needs write access to Git metadata. It leaves the tracked
+hook and launcher in place, even during a review. A review that has
+already started can finish. To switch to API key review, wait for
+active reviews to finish, then reinstall with `--force`. A successful
+ordinary reinstall also removes the hook's Cloud approval.
 
 The shim and the commands for custom hook managers register each run
 in Git metadata as `jev-lint-cloud-<name>.run.<pid>` and remove that
@@ -50,28 +61,29 @@ directory on exit. An approved Cloud hook skips the first push before
 registration when the branch has no upstream. It also skips the review
 when no project is set. Cloud reviews require registration in Git metadata.
 
-A run registered in Git metadata blocks changes to its Cloud permission
-until it finishes. If Git metadata is read-only or registration fails,
-API key reviews use an empty `.jev-lint/hooks/<name>.run.<pid>` directory.
-This blocks Cloud activation and refresh. Only a run registered in Git
-metadata can block revocation.
+If Git metadata is read-only or registration fails, API key reviews use
+an empty `.jev-lint/hooks/<name>.run.<pid>` directory. Both kinds of
+registration prevent hook replacement and Cloud activation while the
+review is active. Use `--revoke-cloud-hook` to remove approval separately.
 
 When neither location is writable, the launcher runs a private temporary
 copy of the ordinary hook. Its `$0` points at that copy. If the original
 script or its Cloud permission changes during an otherwise successful
 run, Git receives exit code 2. Retry with the updated hook.
 
-Cloud permission changes hold a worktree-local lock. A competing install
-or a hook invoked during the update exits with code 2. If installation
-fails, the installer restores the previous hook and Cloud permission.
+Cloud permission changes hold a worktree-local Git lock. A competing
+install or a hook invoked while the lock is held exits with code 2.
+A failed reinstall attempts to restore the previous hook and permission.
+For a credential cutoff, revoke approval before attempting the reinstall.
 
 ### Recover an interrupted update
 
 - If `init` reports an active run, wait for the review to finish. After
   an interruption, check that the hook and its review processes have
   stopped before removing the reported empty directory with `rmdir`.
-  A failed revocation leaves the previous permission in effect. Stop new
-  hook invocations until revocation succeeds.
+  To stop future Cloud reviews immediately, use `--revoke-cloud-hook`.
+  If revocation fails, stop invoking hooks until you verify the permission
+  is gone.
 - If an install lock remains, check that the installer has stopped. The
   Git lock contains its process ID. A failed restore reports the backup
   directory. After an interruption without a diagnostic, use the hook
@@ -110,7 +122,7 @@ before removing that directory with `rmdir` and retrying.
 
 `--force` regenerates the tracked hook. The installer only creates a shim
 at an unused path. If an older jev-lint shim is present, `--force` and
-Cloud mode changes stop with code 2. To migrate the shim, first stop
+Cloud installation stop with code 2. To migrate the shim, first stop
 hooks and their review processes in every checkout that shares it.
 Inspect the shim at the path reported by `init` and move it aside. Run
 `init` again with the intended flags before resuming Git operations.
@@ -120,9 +132,11 @@ For a hook managed by another tool, add the full line printed by `init`
 to the shell hook. Stop earlier reviews and replace any older line for
 the same hook. The line runs the review in a subshell and propagates
 failures to Git even if the hook has more commands afterwards. A clean
-or skipped review lets those commands continue. The ordinary line clears
-Cloud settings before invoking the tracked hook. The Cloud line skips
-the review if permission is absent or the tracked hook has changed.
+or skipped review lets those commands continue. The same line works
+across checkouts. It runs the locally approved Cloud script when the
+tracked body matches and skips a changed body while approval is present.
+In a checkout without approval it clears Cloud settings and runs the
+tracked hook in API key mode. A generated Cloud hook then skips review.
 
 Committing `.jev-lint/hooks/` means every clone gets the hook back the
 moment someone there runs `jev-lint init --pre-commit` again -- no shared

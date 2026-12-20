@@ -135,6 +135,7 @@ answers.
 | `commits --squash [range] --message-file <path\|->` | the whole range as one change — the diff from its merge base — judged against that message: a pull request's description (`gh pr view --json title,body -q '.title+"\n\n"+.body' \| jev-lint commits --squash main..HEAD --message-file -`), a changelog entry. `--message <text>` inline. One subject, named by the range |
 | `init --pre-push` | write a hook running `commits '@{upstream}..HEAD' --fail-on error`; steps aside with no upstream |
 | `init --pre-commit --cloud-hook` / `init --pre-push --cloud-hook` | install a [Google Cloud hook](#google-cloud) using the repository's local CLI |
+| `init --pre-commit --revoke-cloud-hook` / `init --pre-push --revoke-cloud-hook` | remove [Cloud approval](use-hooks.md#install) for future runs of this hook in the current worktree, leaving the hook files in place |
 | `eval [dirs...]` | in a checkout of this repository, or over your own rule directories: run every `rules/<lang>/<id>/` suite (`--repeat n`, default 3), score at the shipped cutoff, compare with the baseline; `--accept` makes the run the baseline, `--accept-last` promotes the previous run without asking, `--replay` re-scores every baseline at the current cutoffs with no request and fails on a regression, a changed question, or a suite reported `blind` or `unstable` (see Calibrating) |
 | `--repeat <n>` / `--labels <path>` | `calibrate`: re-ask n times, fit against labels |
 | `--record <path>` | write a replayable run record — do this for anything you will quote |
@@ -363,15 +364,21 @@ its own verdict cache.
 
 Pin a Cloud-capable release of `jev-lint` in the project's lockfile and use
 that version locally and in CI. Before downgrading, remove `google-cloud:`
-selections from the configuration, command line and `JEV_LINT_MODEL`.
-With a Jev key present, older CLIs can interpret the selector as a Jev
-model name and send the input to the Jev endpoint. Unset
-`JEV_LINT_GOOGLE_ACCESS_TOKEN` and `JEV_LINT_GOOGLE_CLOUD_PROJECT` in the
-hook environment. Before restoring older hooks, stop active reviews and
-revoke each Cloud permission in each worktree. Follow the
-[hook migration steps](use-hooks.md#install) for older shims. Review
-local edits first, then run `jev-lint init --pre-commit --force` or
-`jev-lint init --pre-push --force` for the corresponding hook.
+selections from configuration, CLI arguments and `JEV_LINT_MODEL`. Check
+JavaScript callers too, including wrappers that set `model` in
+`run({ ...options, model: "google-cloud:gemini-decision-2" })`. Disable those
+calls or select the intended provider explicitly before loading the
+older package. With a Jev key present, older versions can interpret the
+selector as a Jev model name and send the input to the Jev endpoint.
+
+Unset `JEV_LINT_GOOGLE_ACCESS_TOKEN` and `JEV_LINT_GOOGLE_CLOUD_PROJECT`
+in the hook environment. Stop active reviews before restoring older
+hooks. In each worktree, use the current version to revoke each hook's
+approval with `jev-lint init --pre-commit --revoke-cloud-hook` or
+`jev-lint init --pre-push --revoke-cloud-hook`.
+Follow the [hook migration steps](use-hooks.md#install) for older shims.
+Review local edits before replacing the tracked hooks with
+`jev-lint init --pre-commit --force` or `jev-lint init --pre-push --force`.
 
 ### Local sign-in
 
