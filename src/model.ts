@@ -95,7 +95,7 @@ export function createLibraryClient(options: JevOptions = {}): AskClient {
 }
 export function createModelClient(options: JevOptions = {}): AskClient {
   const requested = resolveModel(options.model ?? null) ?? DEFAULT_MODEL;
-  if (options.apiKey != null && !options.model?.startsWith("openrouter:") && !isGoogleSelection(options.model)) {
+  if (options.apiKey != null && !isCloudModel(requested) && !options.model?.startsWith("openrouter:") && !isGoogleSelection(options.model)) {
     return new Jev({ ...options, model: requested.startsWith("openrouter:") || isGoogleSelection(requested) ? DEFAULT_MODEL : requested });
   }
   const spec = modelSpec(requested, options.baseUrl);

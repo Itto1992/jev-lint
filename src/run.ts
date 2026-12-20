@@ -394,10 +394,9 @@ export async function run({
   honorSuppressions = true,
 }: RunOptions): Promise<RunResult> {
   const started = Date.now();
-  // The CLI supplies a configured client. An explicit library key without
-  // a model stays with Jev regardless of the process's provider settings.
   if (!client) {
-    const requested = apiKey === null ? resolveModel(model) : model;
+    const resolved = resolveModel(model);
+    const requested = apiKey === null || isCloudModel(resolved) ? resolved : model;
     if (isGoogleSelection(requested)) {
       cachePath = modelCachePath(cachePath, requested);
       rules = modelRules(rules, requested);
@@ -511,6 +510,7 @@ export async function run({
 
   const jev: AskClient = client ?? createLibraryClient({ apiKey, model, ...requestControls });
   const requests = requestSession(jev);
+  const cloud = isCloudModel(jev.model);
   const errors: RunError[] = [];
   let refusalReported = false;
   const reportFailure: ReportFailure = (batch, subjects, error, phase) => {
@@ -617,8 +617,8 @@ export async function run({
 
   let gated = gate(results, { cutoffs, unsureBelow, loose });
   if (gated.findings.length > 0) {
-    const attribution = requests.refused || isCloudModel(jev.model) ? () => requests : () => requestSession(jev);
-    await attributeFindings(gated.findings, batches, attribution, reportFailure, cutoffs);
+    const attribution = requests.refused || cloud ? () => requests : () => requestSession(jev);
+    await attributeFindings(gated.findings, batches, attribution, reportFailure, cutoffs, cloud);
     // Re-derived rather than patched by hand: the attribution pass can
     // retract a finding, and `collect` is what turns the findings array back
     // into the lists and the counts a report reads (see gate.ts).
@@ -646,7 +646,7 @@ export async function run({
     batches,
     cache,
     errors,
-    ...(requests.refused && isCloudModel(jev.model) && { credentialRefused: true }),
+    ...(requests.refused && cloud && { credentialRefused: true }),
     stderr,
     skippedByDiff,
     excluded,
@@ -832,6 +832,7 @@ async function attributeFindings(
   sessionForJob: () => ReturnType<typeof requestSession>,
   report: ReportFailure,
   cutoffs: Record<string, number>,
+  cloud: boolean,
 ): Promise<void> {
   const byIdentity = new Map<string, Finding>();
   for (const f of findings) byIdentity.set(findingIdentity(f), f);
@@ -873,8 +874,16 @@ async function attributeFindings(
       }
       return;
     }
+    const markRefused = () => {
+      if (!cloud) return;
+      for (const { finding } of asked) {
+        if (!finding.reported || finding.violates?.length) continue;
+        const retry = "The instruction check is incomplete. Restore Google Cloud access and rerun with --force (force: true in JavaScript).";
+        finding.nextCheck = finding.nextCheck ? `${finding.nextCheck} ${retry}` : retry;
+      }
+    };
     const jev = sessionForJob();
-    if (jev.refused) return;
+    if (jev.refused) return markRefused();
     try {
       const res = await jev.askSplitting(batch.state, questions);
       let incomplete = 0;
@@ -903,8 +912,12 @@ async function attributeFindings(
           delete finding.nextCheck;
         }
       }
-      if (res.refusal) report(batch, incomplete, res.refusal, "attribute");
+      if (res.refusal) {
+        markRefused();
+        report(batch, incomplete, res.refusal, "attribute");
+      }
     } catch (err: unknown) {
+      if (err instanceof JevError && err.kind === "auth") markRefused();
       report(batch, asked.length, err, "attribute");
     }
   });

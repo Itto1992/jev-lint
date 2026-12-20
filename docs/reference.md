@@ -365,7 +365,8 @@ its own verdict cache.
 In JavaScript, pass the selector as `model` to `run` or the audit `scan`,
 or as `clientOptions.model` to `scanDocuments`, `introspect`,
 `scanRelations` and `screenRelationWorkflow`. An explicit `client` takes
-precedence. The direct `Jev` client rejects Cloud model IDs.
+precedence. Omit `apiKey` when `model` or `JEV_LINT_MODEL` selects Cloud.
+The direct `Jev` client rejects Cloud model IDs.
 
 Pin a Cloud-capable release of `jev-lint` in the project's lockfile and use
 that version locally and in CI. Before downgrading, remove `google-cloud:`
@@ -1427,6 +1428,10 @@ labels among those requested. Invalid verdicts are missing, not clamped to
 zero or cached as clean. Cached and recorded verdicts are also checked at the
 gate. An incomplete attribution follow-up keeps the original finding and
 reports an error; only a complete set of usable negative answers can retract it.
+If Google Cloud rejects the credential, each change finding whose instruction
+check was interrupted or skipped includes a reminder in `nextCheck`. Restore
+access and rerun with `--force` (`force: true` in JavaScript) to bypass cached
+verdicts. These findings still count toward the configured threshold.
 
 These checks do not detect an attacker-influenced answer that fits the schema.
 Reviewed content can contain instructions intended to manipulate the model;
