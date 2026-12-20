@@ -1462,7 +1462,7 @@ await testAsync("run: Cloud rechecks stale, incomplete or invalid cached directi
     const digest = seed.attribution!.digest;
     for (const attribution of [undefined, { digest: "stale", values: [0, 0] }, { digest, values: [0] }, { digest, values: [-1, 0] }]) {
       const cache = Cache.load(cachePath, client.model);
-      cache.set(key, seed, { ...seed, attribution });
+      cache.set(key, seed, { ...seed, ...await cache.startInstructionRefresh(), attribution });
       assert.ok(cache.save());
       client.asked.length = 0;
       const result = await run(options);

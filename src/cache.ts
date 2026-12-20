@@ -356,7 +356,7 @@ export class Cache {
     delete entry.verdictOrder;
     delete entry.otherColdVerdicts;
     const previous = this.entries.get(key);
-    if (!entry.instructionRefresh && (previous?.attribution || previous?.instructionGeneration !== undefined)) {
+    if (entry.instructionGeneration === undefined && (previous?.attribution || previous?.instructionGeneration !== undefined)) {
       entry.instructionGeneration = generation(previous) + 1;
     }
     this.stage(key, entry);
@@ -410,7 +410,7 @@ export class Cache {
       }
       ledger.flush({ model });
       for (const [key, entry] of this.pending) {
-        if (entry.attribution) this.entries.set(key, ledger.get(key) ?? entry);
+        if (entry.attribution || entry.instructionGeneration !== undefined) this.entries.set(key, ledger.get(key) ?? entry);
       }
       this.pending.clear();
       return true;
