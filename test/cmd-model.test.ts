@@ -70,6 +70,7 @@ function cleanBatch() {
 }
 
 function hookProject() {
+  writeFileSync("package-lock.json", "{}");
   const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.org", ...args], { stdio: "pipe" });
   git("commit", "-qm", "Add identity");
   git("branch", "base");

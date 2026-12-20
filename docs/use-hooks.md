@@ -28,9 +28,12 @@ and repeat the corresponding `init` command with `--force`.
 Each command installs a tracked hook at `.jev-lint/hooks/<name>` and
 creates a missing shim at `<git hooks dir>/<name>`.
 Run `init` with `--cloud-hook` for each
-hook in each worktree that should use Cloud. Install the pinned dependencies
-first. The installer records the approved script and a fingerprint of
-the local CLI at `git rev-parse --git-path jev-lint-cloud-<name>`.
+hook in each worktree that should use Cloud. Keep a package manager lockfile
+at the root of the checkout (`package-lock.json`, `npm-shrinkwrap.json`,
+`pnpm-lock.yaml`, `yarn.lock`, `bun.lock` or `bun.lockb`). Install and verify
+the pinned dependencies first. The installer records the approved script
+and a fingerprint of the local CLI at
+`git rev-parse --git-path jev-lint-cloud-<name>`.
 The shim runs the approved local copy with Cloud access only while the
 tracked hook matches it byte for byte. A generated Cloud hook skips review
 if the approval is absent or the script has changed, even when an API key
@@ -40,12 +43,15 @@ edits before regenerating and approving the script with
 An ordinary hook in its place runs in API key mode.
 
 Before each Cloud command the hook checks the executable and its resolved
-path, the installed `jev-lint` package manifest and `dist` files, and the
-checkout's package manager lockfiles. A missing or changed installation
-stops Git with exit code 2. After a dependency update, verify the new
-installation and repeat `init` with `--cloud-hook --force` for each
-approved hook. Use a trusted checkout, Node runtime and tools on `PATH`.
-Stop hooks before replacing dependencies.
+path, the installed `jev-lint` manifest and `dist` files, the resolved
+`yaml` and `@ast-grep/cli` packages, and the root lockfiles. A change to
+these files stops Git with exit code 2. Stop hooks before replacing
+dependencies. After verifying an update, repeat `init` with
+`--cloud-hook --force` for each approved hook.
+
+Approval records the files present at installation time. You are responsible
+for verifying dependency integrity and trusting the checkout, Node runtime
+and external tools, including `JEV_LINT_AST_GREP` and programs on `PATH`.
 
 Repositories sharing a hooks directory and linked worktrees keep separate
 permissions. To remove approval for future runs of one hook, run the

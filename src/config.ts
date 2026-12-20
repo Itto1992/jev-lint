@@ -649,15 +649,23 @@ function add(file) {
   const bytes = fs.readFileSync(real);
   digest.update(JSON.stringify([file, real, bytes.length])).update(bytes);
 }
-add(cli);
-for (const name of ["package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb", "node_modules/jev-lint/package.json"]) {
-  if (fs.existsSync(name)) add(name);
-}
-const dist = "node_modules/jev-lint/dist";
-if (fs.existsSync(dist)) {
-  for (const file of fs.readdirSync(dist, {recursive:true}).sort()) {
-    const name = path.join(dist, file);
+function addTree(dir) {
+  for (const file of fs.readdirSync(dir, { recursive: true }).sort()) {
+    const name = path.join(dir, file);
     if (fs.statSync(name).isFile()) add(name);
+  }
+}
+const locks = ["package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb"].filter(fs.existsSync);
+if (!locks.length) throw new Error("Missing root lockfile");
+locks.forEach(add);
+add(cli);
+const pkg = "node_modules/jev-lint";
+if (fs.existsSync(pkg + "/dist")) addTree(pkg + "/dist");
+if (fs.existsSync(pkg + "/package.json")) {
+  add(pkg + "/package.json");
+  const resolve = require("node:module").createRequire(path.join(fs.realpathSync(pkg), "dist", "cli.js")).resolve;
+  for (const dependency of ["yaml", "@ast-grep/cli"]) {
+    addTree(path.dirname(resolve(dependency + "/package.json")));
   }
 }
 process.stdout.write(digest.digest("hex"));
