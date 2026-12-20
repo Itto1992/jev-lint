@@ -646,7 +646,7 @@ export async function run({
       ? planFor((cloud ? [...wanted.values()].map(group => group[0]!) : keyed).filter(s => s.rule.subject === "change")) : batches;
     const evidence = cloud ? { model: jev.model, cache, scope, force, wanted } : null;
     for (const candidates of [gated.findings, forReplay]) {
-      if (candidates.length) await attributeFindings(candidates, changes, attribution, reportFailure, cutoffs, evidence);
+      if (candidates.length) await attributeFindings(candidates, changes, attribution, reportFailure, evidence);
     }
     // Re-derived rather than patched by hand: the attribution pass can
     // retract a finding, and `collect` is what turns the findings array back
@@ -862,7 +862,6 @@ async function attributeFindings(
   batches: Batch[],
   sessionForJob: () => ReturnType<typeof requestSession>,
   report: ReportFailure,
-  cutoffs: Record<string, number>,
   cloud: {
     model: string; cache: Cache; scope: StrictCacheScope | null; force: boolean;
     wanted: ReadonlyMap<string, Subject[]>;
@@ -880,10 +879,10 @@ async function attributeFindings(
     digest?: string;
   }
 
-  const applyTo = ({ subject, directives, values }: Asked, finding: Finding, skipped: boolean) => {
+  const applyTo = ({ directives, values }: Asked, finding: Finding, skipped: boolean) => {
     if (cloud || finding.instructionScores !== undefined) finding.instructionScores = values;
     if (!finding.reported) return;
-    const at = cutoffFor(subject.rule, cutoffs);
+    const at = finding.at;
     const violates = directives.flatMap(({ file, line, breadcrumb, body }, i) => {
       const value = values[i];
       return value != null && value >= at ? [{ file, line, breadcrumb, body, value }] : [];

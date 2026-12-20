@@ -1186,6 +1186,26 @@ await testAsync("run: Cloud keeps confirmed instructions when an unrelated chang
   } finally { rmSync(cwd, { recursive: true, force: true }); }
 });
 
+await testAsync("run: identical Cloud questions respect each qualified rule's instruction cutoff", async () => {
+  const { run } = await import("../src/run.ts");
+  const cwd = changeFixture();
+  try {
+    const rule = changeRule({ severity: "error" });
+    const first = { ...rule, languageDir: "first" }, second = { ...rule, languageDir: "second" };
+    const client = fakeClient(q => q.instruction ? 0.6 : 0.95);
+    client.model = "google-cloud:gemini-decision-2@lint-project";
+    const opts = { cwd, paths: [], commits: { range: "HEAD" }, client, cachePath: join(cwd, "cache"),
+      cutoffs: { [`first/${rule.id}`]: 0.5, [`second/${rule.id}`]: 0.8 } };
+    for (const rules of [[first, second], [second, first]]) {
+      const result = await run({ ...opts, rules });
+      assert.deepEqual(result.findings.map(f => f.ruleKey), [`first/${rule.id}`]);
+      assert.equal(result.findings[0]?.violates?.length, 2);
+      assert.equal(result.stats.missing, 0);
+      assert.equal(client.asked.length, 3);
+    }
+  } finally { rmSync(cwd, { recursive: true, force: true }); }
+});
+
 function pauseRequests(client: ReturnType<typeof fakeClient>) {
   let start!: () => void, release!: () => void;
   const dispatched = new Promise<void>(resolve => { start = resolve; });
