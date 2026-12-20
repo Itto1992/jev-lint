@@ -24,7 +24,7 @@ import { resolveSubject, widenCommentCapture } from "./state.ts";
 import { buildExplainQuestion, questionId, readAnswer, readChoice } from "./questions.ts";
 import { planBatches, DEFAULT_BATCH_SIZE } from "./batch.ts";
 import { schedule, planMixed, DEFAULT_RULE_BATCH_CAP, type Schedule } from "./schedule.ts";
-import { Cache, verdictKey, contextKey, strictVerdictKey, attributionDigest, type StrictCacheScope } from "./cache.ts";
+import { Cache, verdictKey, contextKey, strictVerdictKey, attributionDigest, type InstructionCheck, type StrictCacheScope } from "./cache.ts";
 import { isUsableAnswer } from "./questions.ts";
 import type { RequestControls } from "./request-control.ts";
 import { gate, collect } from "./gate.ts";
@@ -37,7 +37,7 @@ import { commitSubjects, squashSubjects, stagedSubjects } from "./commits.ts";
 import { findTextFiles, textSubjects } from "./text.ts";
 import { FileIndex, isExcludedBy, tryReadFile } from "./files.ts";
 import { resolvePolicySource, type PolicySource } from "./policy-source.ts";
-import { INSTRUCTION_RUN_SCHEMA, type InstructionScores } from "./types.ts";
+import { COMPETING_RUN_SCHEMA, INSTRUCTION_RUN_SCHEMA, type InstructionScores } from "./types.ts";
 import type {
   CustomLanguages,
   Answer,
@@ -471,13 +471,16 @@ export async function run({
   const results: Scored[] = [];
   const toAsk: Subject[] = [];
   const wanted = new Map<string, Subject[]>();
+  const competing = new Map<string, { key: string; check: InstructionCheck }>();
   const cachedAnswer = (key: string, s: Subject) => {
     const instructions = s.instructions;
     if (!cloud || s.rule.subject !== "change" || !instructions) return cache.get(key, s.rule.kind);
     return cache.get(key, s.rule.kind, () => {
       const checks = directiveQuestions(splitDirectives(instructions.docs), s.id);
-      return { digest: attributionDigest(client!.model, key, checks), count: checks.length,
+      const check = { digest: attributionDigest(client!.model, key, checks), count: checks.length,
         cutoff: cutoffFor(s.rule, cutoffs), maxScore: scaleOf(s.rule) };
+      competing.set(identify(s), { key, check });
+      return check;
     });
   };
   for (const s of keyed) {
@@ -656,6 +659,15 @@ export async function run({
     gated = collect(gated.all, { cutoffs, unsureBelow, loose });
   }
   const cacheWriteFailed = cloud && !saveVerdicts();
+  if (competing.size) for (const finding of gated.all) {
+    const context = competing.get(findingIdentity(finding));
+    if (!context || finding.value === null) continue;
+    const verdicts = cache.instructionVerdicts(context.key, context.check);
+    const current = verdicts.find(v => v.value === finding.value);
+    if (!current || verdicts.length < 2) continue;
+    finding.instructionScores ??= current.instructionScores;
+    finding.instructionAlternatives = verdicts.filter(v => v !== current);
+  }
   if (explain && !requests.refused) await explainFindings(gated.findings, batches, requests, reportFailure);
   // Attached by identity rather than by position: `gate` happens to map 1:1
   // over its input, and relying on that is the same coupling that once
@@ -1074,8 +1086,10 @@ export function buildRecord(
   result: RunResult,
   { arm, cutoffs, unsureBelow }: { arm: StateArm | null; cutoffs: Record<string, number>; unsureBelow: number | null },
 ): Record<string, unknown> {
+  const competing = result.all.some(f => f.instructionAlternatives?.length);
   return {
-    schema: result.all.some(f => f.instructionScores !== undefined) ? INSTRUCTION_RUN_SCHEMA : "jev-lint-run-1",
+    schema: competing ? COMPETING_RUN_SCHEMA
+      : result.all.some(f => f.instructionScores !== undefined) ? INSTRUCTION_RUN_SCHEMA : "jev-lint-run-1",
     policy: result.policy ?? null,
     recorded: new Date().toISOString(),
     model: result.servedModel ?? null,
@@ -1111,6 +1125,10 @@ export function buildRecord(
       ...(f.instructionScores !== undefined && {
         instructionScores: f.instructionScores,
         instructionCount: f.instructionScores?.length ?? null,
+        ...(competing && {
+          instructionAlternatives: f.instructionAlternatives ?? [],
+          instructionVerdictCount: 1 + (f.instructionAlternatives?.length ?? 0),
+        }),
       }),
       arm: f.arm ?? null,
     })),

@@ -46,7 +46,7 @@ import { Ledger, compareOrder, isLedgerTime, type Resolved } from "./ledger.ts";
 import { ruleTextHash } from "./rules.ts";
 import { isCloudModel } from "./jev.ts";
 import { isUsableAnswer, validInstructionScores } from "./questions.ts";
-import type { Answer, Batch, CachedAttribution, CachedVerdict, CacheEntry, Grouping, InstructionScores, LedgerOrder, Question, Rule, RuleKind, StateArm, Subject } from "./types.ts";
+import type { Answer, Batch, CachedAttribution, CachedVerdict, CacheEntry, Grouping, InstructionScores, InstructionVerdict, LedgerOrder, Question, Rule, RuleKind, StateArm, Subject } from "./types.ts";
 
 export interface StrictCacheScope { namespace: string; repository: string; endpoint: string; model: string; policyDigest?: string }
 
@@ -189,22 +189,20 @@ function withOrder(row: Resolved<CacheEntry>): Resolved<CacheEntry> {
   return { ...verdictOrder, value: entry };
 }
 
-function confirmedThrough(value: number, proof: CachedAttribution | undefined): number {
+function confirmedThrough(value: number, scores: InstructionScores | undefined): number {
   let highest = -1;
-  for (const score of proof?.values ?? []) {
+  for (const score of scores ?? []) {
     if (score !== null) highest = Math.max(highest, score);
   }
   return Math.min(value, highest);
 }
 
-interface InstructionCheck { digest: string; count: number; cutoff: number; maxScore?: number }
+export interface InstructionCheck { digest: string; count: number; cutoff: number; maxScore?: number }
 
-function selectVerdict(entry: CacheEntry, { digest, count, cutoff, maxScore }: InstructionCheck): CachedVerdict {
-  const candidates = [entry, ...entry.otherColdVerdicts!].filter(v => isUsableAnswer(v, entry.kind, maxScore));
+export function selectInstructionVerdict(candidates: InstructionVerdict[], cutoff: number): InstructionVerdict | undefined {
   const ranked = candidates.map(verdict => {
-    const proof = proofFor(verdict, digest, count);
-    const support = confirmedThrough(verdict.value, proof);
-    const pending = verdict.value >= cutoff && count > 0 && (!proof || proof.values.includes(null));
+    const support = confirmedThrough(verdict.value, verdict.instructionScores);
+    const pending = verdict.value >= cutoff && verdict.instructionScores.includes(null);
     return { verdict, support, pending };
   });
   const confirmed = ranked.some(r => r.support >= cutoff);
@@ -212,7 +210,7 @@ function selectVerdict(entry: CacheEntry, { digest, count, cutoff, maxScore }: I
   if (!confirmed && unfinished.length) {
     return unfinished.sort((a, b) => b.verdict.value - a.verdict.value)[0].verdict;
   }
-  return ranked.sort((a, b) => b.support - a.support || b.verdict.value - a.verdict.value)[0]?.verdict ?? entry;
+  return ranked.sort((a, b) => b.support - a.support || b.verdict.value - a.verdict.value)[0]?.verdict;
 }
 
 readCacheEntry.merge = (latest: Resolved<CacheEntry>, earlier?: Resolved<CacheEntry>): Resolved<CacheEntry> => {
@@ -245,7 +243,7 @@ function mergeColdVerdicts(a: Resolved<CacheEntry>, b: Resolved<CacheEntry>): Re
     }
   }
   const [winner, ...rest] = [...byScore.values()].sort((x, y) =>
-    confirmedThrough(y.value.value, y.value.attribution) - confirmedThrough(x.value.value, x.value.attribution) || y.value.value - x.value.value);
+    confirmedThrough(y.value.value, y.value.attribution?.values) - confirmedThrough(x.value.value, x.value.attribution?.values) || y.value.value - x.value.value);
   if (rest.length) winner.value.otherColdVerdicts = rest.map(row => verdictFields(row.value));
   return winner;
 }
@@ -379,9 +377,22 @@ export class Cache {
       return null;
     }
     this.hits += 1;
-    const selected = check && Array.isArray(e.otherColdVerdicts) && e.otherColdVerdicts.length
-      ? selectVerdict(e, check()) : e;
-    return { value: selected.value, confidence: selected.confidence ?? null, kind: selected.kind };
+    if (check && Array.isArray(e.otherColdVerdicts) && e.otherColdVerdicts.length) {
+      const context = check();
+      const chosen = selectInstructionVerdict(this.instructionVerdicts(key, context), context.cutoff);
+      if (chosen) return { value: chosen.value, confidence: chosen.confidence, kind };
+    }
+    return { value: e.value, confidence: e.confidence ?? null, kind };
+  }
+
+  instructionVerdicts(key: string, { digest, count, maxScore }: InstructionCheck): InstructionVerdict[] {
+    const entry = this.entries.get(key);
+    if (!entry) return [];
+    const others = Array.isArray(entry.otherColdVerdicts) ? entry.otherColdVerdicts : [];
+    return [entry, ...others].filter(v => isUsableAnswer(v, entry.kind, maxScore)).map(v => ({
+      value: v.value, confidence: v.confidence,
+      instructionScores: proofFor(v, digest, count)?.values ?? Array(count).fill(null),
+    }));
   }
 
   set(key: string, answer: Answer | null, provenance: Partial<CacheEntry> = {}): void {

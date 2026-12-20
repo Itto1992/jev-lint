@@ -1318,7 +1318,9 @@ await testAsync("run: conflicting cold Cloud scores cannot create a blocker from
 });
 
 await testAsync("run: the active Cloud cutoff decides when a competing incomplete verdict needs recovery", async () => {
-  const { run } = await import("../src/run.ts");
+  const { run, buildRecord } = await import("../src/run.ts");
+  const { cmdReplay } = await import("../src/cli/cmd-replay.ts");
+  const { parseArgs } = await import("../src/cli/args.ts");
   const cwd = changeFixture();
   try {
     const rule = changeRule({ severity: "error" });
@@ -1334,11 +1336,33 @@ await testAsync("run: the active Cloud cutoff decides when a competing incomplet
       assert.ok(blocks((await run({ ...opts, client: fast })).findings, "error"));
     } finally { release(); }
     assert.equal((await late).findings[0]?.category, "advisory");
-    const low = await run({ ...opts, client: retry });
+    const low = await run({ ...opts, client: retry, recordInstructions: true });
     assert.ok(blocks(low.findings, "error"));
     assert.equal(low.findings[0]?.value, 0.6);
+    const path = join(cwd, "record.json");
+    const replay = (at: number) => {
+      const args = parseArgs([path, "--json", "--at", `${rule.id}=${at}`], { color: false });
+      let output = "";
+      const code = cmdReplay(args, s => { output += s; }, () => {});
+      return { code, ...JSON.parse(output) };
+    };
+    const record = buildRecord(low, { arm: null, cutoffs: {}, unsureBelow: null });
+    writeFileSync(path, JSON.stringify(record));
+    assert.equal(replay(0.5).code, 1);
+    assert.equal(replay(0.8).code, 3);
+    assert.equal(replay(0.8).stats.missing, 1);
+    assert.equal(replay(0.96).code, 0);
+    const invalid = JSON.parse(JSON.stringify(record));
+    invalid.answers[0].instructionAlternatives = [];
+    writeFileSync(path, JSON.stringify(invalid));
+    assert.equal(replay(0.8).code, 3);
+    const malformed = JSON.parse(JSON.stringify(record));
+    malformed.answers[0].instructionAlternatives[0].instructionScores = [0.1];
+    writeFileSync(path, JSON.stringify(malformed));
+    assert.equal(replay(0.8).code, 3);
+    writeFileSync(path, JSON.stringify(record));
     assert.equal(retry.spent.calls, 0);
-    const higher = { ...opts, client: retry, cutoffs: { [rule.id]: 0.8 } };
+    const higher = { ...opts, client: retry, cutoffs: { [rule.id]: 0.8 }, recordInstructions: true };
     const recovered = await run(higher);
     assert.ok(blocks(recovered.findings, "error"));
     assert.equal(recovered.findings[0]?.value, 0.95);
@@ -1346,6 +1370,11 @@ await testAsync("run: the active Cloud cutoff decides when a competing incomplet
     assert.equal(retry.asked.length, 1);
     assert.match(String((retry.asked[0]!.instructions as { body: string }).body), /changelog/);
     assert.deepEqual((await run(higher)).findings, recovered.findings);
+    assert.equal(replay(0.8).code, 3);
+    writeFileSync(path, JSON.stringify(buildRecord(recovered, { arm: null, cutoffs: higher.cutoffs, unsureBelow: null })));
+    assert.equal(replay(0.8).code, 1);
+    assert.equal(replay(0.8).findings[0]?.value, 0.95);
+    assert.equal(replay(0.93).code, 0);
     assert.equal(retry.asked.length, 1);
   } finally { rmSync(cwd, { recursive: true, force: true }); }
 });

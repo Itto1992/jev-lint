@@ -1383,9 +1383,13 @@ When recording Cloud changes, `--record` (`recordInstructions: true` in
 JavaScript) also checks instructions for changes below the cutoff. This
 can add requests and lets `replay` score those changes at lower cutoffs
 offline. If a change crosses the selected cutoff, replay counts an
-inconclusive instruction check as missing. Records carrying instruction
-scores use `jev-lint-run-2`. Older readers reject these records. The current
-reader also accepts `jev-lint-run-1`.
+inconclusive instruction check as missing. Single-verdict records with
+instruction scores use `jev-lint-run-2`. When concurrent first checks
+produce different verdicts, `jev-lint-run-3` stores each score with the
+instruction answers for that score. Replay selects the pair at the requested
+cutoff using the same rule as a live check. The current reader supports all
+three versions, including `jev-lint-run-1`. Earlier readers reject unknown
+versions.
 
 These checks do not detect an attacker-influenced answer that fits the schema.
 Reviewed content can contain instructions intended to manipulate the model;
