@@ -688,6 +688,40 @@ await testAsync("cmd-model: a delayed refusal for superseded ADC leaves queued w
   });
 });
 
+await testAsync("cmd-model: a late 401 on the last ADC attempt leaves the replacement available", async () => {
+  await project(async () => {
+    const first = stubAdc(), second = randomUUID(), third = randomUUID();
+    let waiting!: () => void, release!: () => void, delayed = false, accepted = 0;
+    const retry = new Promise<void>(resolve => { waiting = resolve; });
+    const reply = new Promise<void>(resolve => { release = resolve; });
+    const client = new Gemini({ cloudProject: "lint-project", model: "gemini-decision-2",
+      fetch: async (_, init) => {
+        const header = new Headers(init?.headers).get("authorization");
+        if (header === `Bearer ${first}`) process.env.JEV_TEST_GOOGLE_KEY = second;
+        else if (header === `Bearer ${second}`) {
+          if (!delayed) { delayed = true; waiting(); await reply; }
+          else process.env.JEV_TEST_GOOGLE_KEY = third;
+        } else if (header === `Bearer ${third}`) {
+          accepted++;
+          return cleanBatch();
+        } else throw new Error("unexpected authorization");
+        return new Response(null, { status: 401 });
+      },
+    });
+    const session = requestSession(client);
+    const ask = () => session.askSplitting({}, { n: { type: "noul", instructions: {}, criteria: { true: "yes", false: "no" } } });
+    const pending = ask();
+    await retry;
+    assert.ok((await ask()).answers?.n);
+    release();
+    await assert.rejects(pending, /401/);
+    assert.equal(session.refused, false);
+    assert.ok((await ask()).answers?.n);
+    assert.equal(accepted, 2);
+    assert.equal(readFileSync("calls", "utf8").trim().split("\n").length, 3);
+  });
+});
+
 await testAsync("cmd-model: Google Cloud stops after a second ADC rejection without disclosing the response", async () => {
   await project(async () => {
     const token = stubAdc();
