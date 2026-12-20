@@ -4,12 +4,28 @@
 import { readFileSync } from "node:fs";
 import { gapReport } from "../calibrate.ts";
 import { decide, collect, blocks } from "../gate.ts";
-import { validInstructionScores } from "../questions.ts";
+import { isUsableAnswer, validInstructionScores } from "../questions.ts";
+import { selectInstructionVerdict } from "../cache.ts";
+import { cutoffFor, scaleOf } from "../rules.ts";
 import { formatPretty, formatJson, formatGithub, formatGaps } from "../report.ts";
-import { INSTRUCTION_RUN_SCHEMA, type Answer, type Finding, type Rule, type Subject } from "../types.ts";
+import { COMPETING_RUN_SCHEMA, INSTRUCTION_RUN_SCHEMA, type Answer, type Finding, type InstructionVerdict, type Rule, type Subject } from "../types.ts";
 import type { Options, Log } from "./args.ts";
 import { emitFits, mergeRuns } from "./cmd-calibrate.ts";
 import { formatSarif } from "../sarif.ts";
+
+function replayVerdict(row: Record<string, unknown>, answer: Answer, rule: Rule, cutoff: number): InstructionVerdict | undefined {
+  const alternatives = row.instructionAlternatives;
+  if (!Array.isArray(alternatives) || alternatives.length + 1 !== row.instructionVerdictCount
+    || answer.kind !== rule.kind || !validInstructionScores(row.instructionScores)) return;
+  const candidates: InstructionVerdict[] = [
+    { value: answer.value, confidence: answer.confidence, instructionScores: row.instructionScores }, ...alternatives,
+  ];
+  if (!candidates.every(candidate => candidate && validInstructionScores(candidate.instructionScores)
+    && candidate.instructionScores.length === row.instructionCount
+    && isUsableAnswer({ ...candidate, kind: rule.kind }, rule.kind, scaleOf(rule)))
+    || new Set(candidates.map(v => v.value)).size !== candidates.length) return;
+  return selectInstructionVerdict(candidates, cutoff);
+}
 
 export function cmdReplay(opts: Options, out: Log, log: Log): number {
   const path = opts.paths[0];
@@ -24,7 +40,8 @@ export function cmdReplay(opts: Options, out: Log, log: Log): number {
     log(`could not read ${path}: ${String(err).slice(0, 160)}`);
     return 2;
   }
-  const withInstructions = record?.schema === INSTRUCTION_RUN_SCHEMA;
+  const competing = record?.schema === COMPETING_RUN_SCHEMA;
+  const withInstructions = competing || record?.schema === INSTRUCTION_RUN_SCHEMA;
   if (!withInstructions && record?.schema !== "jev-lint-run-1") {
     log(`${path}: unexpected schema ${record?.schema}`);
     return 2;
@@ -77,10 +94,18 @@ export function cmdReplay(opts: Options, out: Log, log: Log): number {
   const cutoffs = { ...(record.cutoffs ?? {}), ...opts.at };
   const options = { cutoffs, unsureBelow: opts.unsureBelow ?? record.unsureBelow, loose: opts.loose };
   const all = results.map(({ subject, answer }: { subject: Subject; answer: Answer | null }, i: number) => {
+    const row = record.answers[i];
+    let scores = row.instructionScores;
+    if (competing && subject.rule.subject === "change" && answer &&
+      !(row.instructionVerdictCount === 1 && Array.isArray(row.instructionAlternatives) && !row.instructionAlternatives.length)) {
+      const selected = replayVerdict(row, answer, subject.rule, cutoffFor(subject.rule, cutoffs));
+      if (!selected) return decide(subject, null, options);
+      answer = { value: selected.value, confidence: selected.confidence, kind: answer.kind };
+      scores = selected.instructionScores;
+    }
     const finding = decide(subject, answer, options);
-    const scores = record.answers[i].instructionScores;
     if (!finding.reported || subject.rule.subject !== "change" || (!withInstructions && scores === undefined)) return finding;
-    if (!validInstructionScores(scores) || (withInstructions && scores.length !== record.answers[i].instructionCount)) {
+    if (!validInstructionScores(scores) || (withInstructions && scores.length !== row.instructionCount)) {
       return decide(subject, null, options);
     }
     if (!scores.some(value => value !== null && value >= finding.at)) {

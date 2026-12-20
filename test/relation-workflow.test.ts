@@ -61,13 +61,20 @@ await testAsync("relation-workflow: Cloud refusal keeps completed judgments in t
     assert.equal(workflow.rounds[0].report.coverage.answered, 1);
     assert.equal(requests, stopped ? 2 : 4);
     assert.equal(workflow.stopReason, stopped ? "request-failed" : "answered");
+    assert.equal(workflow.report.schema, "jev-lint-relations-1");
+    assert.ok(workflow.rounds.every(r => !Object.hasOwn(r.report, "credentialRefused")));
+    assert.equal(workflow.schema, stopped ? "jev-lint-relation-workflow-2" : "jev-lint-relation-workflow-1");
+    assert.deepEqual(parseRelationReport(JSON.parse(JSON.stringify(workflow.report)), workflow.input), workflow.report);
     assert.deepEqual(await parseRelationWorkflow(JSON.parse(JSON.stringify(workflow)), input), workflow);
     if (stopped) {
       assert.deepEqual(workflow.input, input);
       const missingRefusal = JSON.parse(JSON.stringify(workflow));
-      delete missingRefusal.report.credentialRefused;
-      delete missingRefusal.rounds[0].report.credentialRefused;
+      delete missingRefusal.credentialRefused;
       await assert.rejects(parseRelationWorkflow(missingRefusal, input), /workflow/);
+      await assert.rejects(parseRelationWorkflow({ ...workflow, schema: "jev-lint-relation-workflow-1" }, input), /workflow/);
+    } else {
+      const forged = { ...workflow, schema: "jev-lint-relation-workflow-2", credentialRefused: true, stopReason: "request-failed" };
+      await assert.rejects(parseRelationWorkflow(forged, input), /workflow/);
     }
   }
 });

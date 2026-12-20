@@ -21,7 +21,7 @@ export function resolution(input: RelationInput, relation: RelationSubject, judg
 }
 
 export function assembleReport(input: RelationInput, plan: RelationReport["plan"], candidates: RelationCandidate[], model: string | null,
-  usage: RelationReport["usage"], errors: RelationReport["errors"], promptRevision: string, credentialRefused = false): RelationReport {
+  usage: RelationReport["usage"], errors: RelationReport["errors"], promptRevision: string): RelationReport {
   const ledger = input.expectedClaimIds.map((claimId) => {
     const plannedRelationIds = input.relations.filter((relation) => relation.claimId === claimId).map((relation) => relation.id);
     return { claimId, plannedRelationIds,
@@ -38,7 +38,7 @@ export function assembleReport(input: RelationInput, plan: RelationReport["plan"
     outsideChange: plan.excluded.filter((item) => item.reason === "outside-change").length };
   const status = plan.selected.length > 0 && answered === 0 ? "failed" : coverage.missing || coverage.unplannedClaims || coverage.insufficientContext || coverage.ungroundedRelations || coverage.deferred ? "partial" : "complete";
   return { schema: "jev-lint-relations-1", repository: input.repository, sourceSha: input.sourceSha, runId: input.runId, inputDigest: relationDigest(input), status,
-    engine: { model, promptRevision }, plan, candidates, ledger, coverage, usage, errors, ...(credentialRefused && { credentialRefused: true }) };
+    engine: { model, promptRevision }, plan, candidates, ledger, coverage, usage, errors };
 }
 
 /** Bind an artifact to the exact requested input, plan and current prompt. Origin still needs a trusted channel. */
@@ -74,8 +74,7 @@ export function parseRelationReport(raw: unknown, rawInput: RelationInput, optio
   const missing = report.candidates.filter((candidate) => candidate.judgment === null || candidate.claimJudgment === null);
   if (report.errors.length !== missing.length || new Set(report.errors.map((e) => e.relationId)).size !== missing.length
     || report.errors.some((error) => !error || !missing.some((c) => c.relationId === error.relationId) || !["request-failed", "unusable-answer"].includes(error.code))) return fail();
-  if (report.credentialRefused && !report.errors.some(e => e.code === "request-failed" && e.relationId === plan.selected.at(-1))) return fail();
-  const rebuilt = assembleReport(input, plan, report.candidates, report.engine.model, report.usage, report.errors, promptRevision, report.credentialRefused === true);
+  const rebuilt = assembleReport(input, plan, report.candidates, report.engine.model, report.usage, report.errors, promptRevision);
   if (!isDeepStrictEqual(report, rebuilt)) return fail();
   return structuredClone(rebuilt);
 }

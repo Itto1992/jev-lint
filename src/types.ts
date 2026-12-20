@@ -673,7 +673,13 @@ export interface Batch {
 // ------------------------------------------------------------------ findings
 
 export type InstructionScores = (number | null)[];
+export interface InstructionVerdict {
+  value: number;
+  confidence: number | null;
+  instructionScores: InstructionScores;
+}
 export const INSTRUCTION_RUN_SCHEMA = "jev-lint-run-2";
+export const COMPETING_RUN_SCHEMA = "jev-lint-run-3";
 
 export interface Finding {
   matchStartByte?: number;
@@ -736,6 +742,7 @@ export interface Finding {
    */
   violates?: Array<{ file: string; line: number; breadcrumb: string; body: string; value: number }>;
   instructionScores?: InstructionScores | null;
+  instructionAlternatives?: InstructionVerdict[];
 }
 
 export interface GateStats {
@@ -860,6 +867,7 @@ export interface RunResult extends GateResult {
   cache?: unknown;
   errors?: RunError[];
   credentialRefused?: boolean;
+  cacheWriteFailed?: boolean;
   stderr?: string;
   skippedByDiff?: number;
   /** Subjects under an `exclude` path, never judged. */

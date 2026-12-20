@@ -234,6 +234,22 @@ test("cache: competing verdicts use only evidence for the active instruction que
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+test("cache: updates for competing scores in one save remain attached to each verdict", () => {
+  const dir = mkdtempSync(join(tmpdir(), "jev-scores-"));
+  try {
+    writeVersion(dir, "a", "2020-01-01T00:00:01Z", 0.95, 0, [0.1, null]);
+    writeVersion(dir, "b", "2020-01-01T00:00:02Z", 0.7, 0, [null, 0.2]);
+    const cache = Cache.load(dir);
+    cache.setAttribution("item", "context", [0.1, 0.9], 0.95);
+    cache.setAttribution("item", "context", [0.6, 0.2], 0.7);
+    assert.ok(cache.save());
+    Ledger.load(dir, CACHE_SCHEMA, readCacheEntry).compact();
+    const updated = Cache.load(dir);
+    assert.deepEqual(updated.getAttribution("item", "context", 2, 0.95), [0.1, 0.9]);
+    assert.deepEqual(updated.getAttribution("item", "context", 2, 0.7), [0.6, 0.2]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("cache: compaction keeps overlapping evidence for each distinct cold verdict", () => {
   for (const [a, b, c] of ["abc", "acb", "bac", "bca", "cab", "cba"]) {
     const dir = mkdtempSync(join(tmpdir(), "jev-cold-"));

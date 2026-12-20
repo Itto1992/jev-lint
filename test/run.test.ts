@@ -1186,6 +1186,26 @@ await testAsync("run: Cloud keeps confirmed instructions when an unrelated chang
   } finally { rmSync(cwd, { recursive: true, force: true }); }
 });
 
+await testAsync("run: identical Cloud questions respect each qualified rule's instruction cutoff", async () => {
+  const { run } = await import("../src/run.ts");
+  const cwd = changeFixture();
+  try {
+    const rule = changeRule({ severity: "error" });
+    const first = { ...rule, languageDir: "first" }, second = { ...rule, languageDir: "second" };
+    const client = fakeClient(q => q.instruction ? 0.6 : 0.95);
+    client.model = "google-cloud:gemini-decision-2@lint-project";
+    const opts = { cwd, paths: [], commits: { range: "HEAD" }, client, cachePath: join(cwd, "cache"),
+      cutoffs: { [`first/${rule.id}`]: 0.5, [`second/${rule.id}`]: 0.8 } };
+    for (const rules of [[first, second], [second, first]]) {
+      const result = await run({ ...opts, rules });
+      assert.deepEqual(result.findings.map(f => f.ruleKey), [`first/${rule.id}`]);
+      assert.equal(result.findings[0]?.violates?.length, 2);
+      assert.equal(result.stats.missing, 0);
+      assert.equal(client.asked.length, 3);
+    }
+  } finally { rmSync(cwd, { recursive: true, force: true }); }
+});
+
 function pauseRequests(client: ReturnType<typeof fakeClient>) {
   let start!: () => void, release!: () => void;
   const dispatched = new Promise<void>(resolve => { start = resolve; });
@@ -1298,7 +1318,9 @@ await testAsync("run: conflicting cold Cloud scores cannot create a blocker from
 });
 
 await testAsync("run: the active Cloud cutoff decides when a competing incomplete verdict needs recovery", async () => {
-  const { run } = await import("../src/run.ts");
+  const { run, buildRecord } = await import("../src/run.ts");
+  const { cmdReplay } = await import("../src/cli/cmd-replay.ts");
+  const { parseArgs } = await import("../src/cli/args.ts");
   const cwd = changeFixture();
   try {
     const rule = changeRule({ severity: "error" });
@@ -1314,11 +1336,47 @@ await testAsync("run: the active Cloud cutoff decides when a competing incomplet
       assert.ok(blocks((await run({ ...opts, client: fast })).findings, "error"));
     } finally { release(); }
     assert.equal((await late).findings[0]?.category, "advisory");
-    const low = await run({ ...opts, client: retry });
+    const denied = fakeClient(() => { throw new JevError("denied", { kind: "auth" }); });
+    denied.model = retry.model;
+    const highRule = { ...rule, languageDir: "raised" };
+    const highKey = `raised/${rule.id}`;
+    const cutoffs = { [highKey]: 0.8 };
+    for (const rules of [[rule, highRule], [highRule, rule]]) {
+      const both = await run({ ...opts, client: denied, rules, cutoffs });
+      const standard = both.findings.find(f => f.ruleKey === rule.id);
+      const strict = both.findings.find(f => f.ruleKey === highKey);
+      assert.equal(standard?.violates?.length, 2);
+      assert.equal(strict?.category, "advisory");
+      assert.deepEqual(strict?.instructionScores, [0.1, null]);
+      assert.ok(both.credentialRefused);
+    }
+    const low = await run({ ...opts, client: retry, recordInstructions: true });
     assert.ok(blocks(low.findings, "error"));
     assert.equal(low.findings[0]?.value, 0.6);
+    const path = join(cwd, "record.json");
+    const replay = (at: number) => {
+      const args = parseArgs([path, "--json", "--at", `${rule.id}=${at}`], { color: false });
+      let output = "";
+      const code = cmdReplay(args, s => { output += s; }, () => {});
+      return { code, ...JSON.parse(output) };
+    };
+    const record = buildRecord(low, { arm: null, cutoffs: {}, unsureBelow: null });
+    writeFileSync(path, JSON.stringify(record));
+    assert.equal(replay(0.5).code, 1);
+    assert.equal(replay(0.8).code, 3);
+    assert.equal(replay(0.8).stats.missing, 1);
+    assert.equal(replay(0.96).code, 0);
+    const invalid = JSON.parse(JSON.stringify(record));
+    invalid.answers[0].instructionAlternatives = [];
+    writeFileSync(path, JSON.stringify(invalid));
+    assert.equal(replay(0.8).code, 3);
+    const malformed = JSON.parse(JSON.stringify(record));
+    malformed.answers[0].instructionAlternatives[0].instructionScores = [0.1];
+    writeFileSync(path, JSON.stringify(malformed));
+    assert.equal(replay(0.8).code, 3);
+    writeFileSync(path, JSON.stringify(record));
     assert.equal(retry.spent.calls, 0);
-    const higher = { ...opts, client: retry, cutoffs: { [rule.id]: 0.8 } };
+    const higher = { ...opts, client: retry, cutoffs: { [rule.id]: 0.8 }, recordInstructions: true };
     const recovered = await run(higher);
     assert.ok(blocks(recovered.findings, "error"));
     assert.equal(recovered.findings[0]?.value, 0.95);
@@ -1326,7 +1384,49 @@ await testAsync("run: the active Cloud cutoff decides when a competing incomplet
     assert.equal(retry.asked.length, 1);
     assert.match(String((retry.asked[0]!.instructions as { body: string }).body), /changelog/);
     assert.deepEqual((await run(higher)).findings, recovered.findings);
+    assert.equal(replay(0.8).code, 3);
+    writeFileSync(path, JSON.stringify(buildRecord(recovered, { arm: null, cutoffs: higher.cutoffs, unsureBelow: null })));
+    assert.equal(replay(0.8).code, 1);
+    assert.equal(replay(0.8).findings[0]?.value, 0.95);
+    assert.equal(replay(0.93).code, 0);
     assert.equal(retry.asked.length, 1);
+  } finally { rmSync(cwd, { recursive: true, force: true }); }
+});
+
+await testAsync("run: recovery finishes competing above-cutoff checks without reusing another verdict's answers", async () => {
+  const { run, buildRecord } = await import("../src/run.ts");
+  const { cmdReplay } = await import("../src/cli/cmd-replay.ts");
+  const { parseArgs } = await import("../src/cli/args.ts");
+  const cwd = changeFixture();
+  try {
+    const rule = changeRule({ severity: "error" });
+    const opts = { cwd, rules: [rule], paths: [], commits: { range: "HEAD" }, cachePath: join(cwd, "cache") };
+    const high = fakeClient(q => !q.instruction ? 0.95 : String(q.body).includes("left-pad") ? 0.1 : Number.NaN);
+    const lower = fakeClient(q => !q.instruction ? 0.8 : String(q.body).includes("left-pad") ? Number.NaN : 0.2);
+    const retry = fakeClient(q => String(q.body).includes("left-pad") ? 0.9 : 0.1);
+    high.model = lower.model = retry.model = "google-cloud:gemini-decision-2@lint-project";
+    const { dispatched, release } = pauseRequests(high);
+    const late = run({ ...opts, client: high });
+    await Promise.race([dispatched, late.then(() => assert.fail("missing cold lookup"))]);
+    try {
+      assert.equal((await run({ ...opts, client: lower })).findings[0]?.category, "advisory");
+    } finally { release(); }
+    assert.equal((await late).findings[0]?.category, "advisory");
+    const completed = await run({ ...opts, client: retry, recordInstructions: true });
+    assert.ok(blocks(completed.findings, "error"));
+    assert.equal(completed.findings[0]?.value, 0.8);
+    assert.deepEqual(completed.findings[0]?.instructionScores, [0.9, 0.2]);
+    assert.deepEqual((await run({ ...opts, client: retry })).findings, completed.findings);
+    const strict = await run({ ...opts, client: retry, cutoffs: { [rule.id]: 0.85 } });
+    assert.equal(strict.stats.reported, 0);
+    assert.equal(strict.stats.missing, 0);
+    assert.equal(retry.asked.length, 2);
+    assert.equal(retry.spent.calls, 1);
+    const path = join(cwd, "completed.json");
+    writeFileSync(path, JSON.stringify(buildRecord(completed, { arm: null, cutoffs: {}, unsureBelow: null })));
+    const replay = (at: number) => cmdReplay(parseArgs([path, "--at", `${rule.id}=${at}`], { color: false }), () => {}, () => {});
+    assert.equal(replay(0.5), 1);
+    assert.equal(replay(0.85), 0);
   } finally { rmSync(cwd, { recursive: true, force: true }); }
 });
 
@@ -1387,6 +1487,35 @@ await testAsync("run: a blocked Cloud refresh reservation preserves evidence and
     assert.ok(blocks((await run(opts)).findings, "error"));
     assert.equal(client.spent.calls, count);
     assert.equal(readFileSync(counter, "utf8"), "occupied");
+  } finally { rmSync(cwd, { recursive: true, force: true }); }
+});
+
+await testAsync("run: a Cloud change survives interruption during its instruction check", async () => {
+  const { run } = await import("../src/run.ts");
+  const { spawnSync } = await import("node:child_process");
+  const cwd = changeFixture();
+  try {
+    const client = fakeClient(() => 0.9);
+    client.model = "google-cloud:gemini-decision-2@lint-project";
+    const opts = { client, cwd, rules: [changeRule({ severity: "error" })], paths: [],
+      commits: { range: "HEAD" }, cachePath: join(cwd, "cache") };
+    const stopped = spawnSync(process.execPath, ["--experimental-strip-types", "--input-type=module", "--eval", `
+      import { run } from "${new URL("../src/run.ts", import.meta.url).href}";
+      import { changeRule, fakeClient } from "${new URL("./builders.ts", import.meta.url).href}";
+      const client = fakeClient(q => { if (q.instruction) process.exit(72); return 0.8; });
+      client.model = process.argv[3];
+      await run({ client, cwd: process.argv[1], cachePath: process.argv[2], rules: [changeRule({ severity: "error" })],
+        paths: [], commits: { range: "HEAD" } });
+    `, cwd, opts.cachePath, client.model], { encoding: "utf8", timeout: 15000 });
+    assert.equal(stopped.status, 72, stopped.stderr);
+    const resumed = await run(opts);
+    assert.equal(resumed.cachedCount, 1);
+    assert.equal(resumed.findings[0]?.value, 0.8);
+    assert.ok(blocks(resumed.findings, "error"));
+    assert.equal(client.asked.length, 2);
+    assert.ok(client.asked.every(q => isDirectiveQuestion(q as { instructions: Record<string, unknown> })));
+    assert.deepEqual((await run(opts)).findings, resumed.findings);
+    assert.equal(client.asked.length, 2);
   } finally { rmSync(cwd, { recursive: true, force: true }); }
 });
 

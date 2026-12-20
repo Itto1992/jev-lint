@@ -1429,15 +1429,23 @@ zero or cached as clean. Cached and recorded verdicts are also checked at the
 gate. An incomplete attribution follow-up keeps the original finding and
 reports an error; only a complete set of usable negative answers can retract it.
 
+With caching enabled, a check saves its primary verdicts before asking
+about individual instructions. Google Cloud checks append newly answered
+instructions in a second save. If the process stops during that step, a
+rerun can resume from the saved verdicts. If a Cloud check cannot save its
+results, `--json` includes `cacheWriteFailed: true`. A blocking finding
+still exits `1`. An otherwise successful check exits `3`.
+
 For Google Cloud, the cache retains each answered instruction, even when
 a later request fails. Concurrent checks of the same change with the same
 whole-change score combine answers for matching instruction questions.
 If two initial checks return different whole-change scores, each stays
 paired with its own evidence. A rerun prefers the pair that confirms a
 finding at the highest cutoff, breaking ties by whole-change score.
-If no pair confirms a finding at the current cutoff, the run resumes
-the highest whole-change score at or above that cutoff with unanswered
-instructions. Only the missing instructions are requested.
+If no pair confirms a finding at the current cutoff, the run completes
+the pending checks for scores at or above it. Each missing question is
+asked once for that change. Its answer fills only the gaps in the
+corresponding instruction evidence.
 
 A forced refresh starts a new set of answers. With caching enabled, each
 forced change check reserves a number by atomically renaming an empty directory
@@ -1461,9 +1469,13 @@ When recording Cloud changes, `--record` (`recordInstructions: true` in
 JavaScript) also checks instructions for changes below the cutoff. This
 can add requests and lets `replay` score those changes at lower cutoffs
 offline. If a change crosses the selected cutoff, replay counts an
-inconclusive instruction check as missing. Records carrying instruction
-scores use `jev-lint-run-2`. Older readers reject these records. The current
-reader also accepts `jev-lint-run-1`.
+inconclusive instruction check as missing. Single-verdict records with
+instruction scores use `jev-lint-run-2`. When concurrent first checks
+produce different verdicts, `jev-lint-run-3` stores each score with the
+instruction answers for that score. Replay selects the pair at the requested
+cutoff using the same rule as a live check. The current reader supports all
+three versions, including `jev-lint-run-1`. Earlier readers reject unknown
+versions.
 
 These checks do not detect an attacker-influenced answer that fits the schema.
 Reviewed content can contain instructions intended to manipulate the model;
@@ -1622,6 +1634,8 @@ required for `.vibe` files, as with MoonBit. See
 [the dogfood report](internal/dogfood-vibe-lang-2026-09-24.md) for the measured
 coverage and current blind spots.
 
+### Default Jev verdict cache
+
 The verdict cache is the ledger directory `.jev-lint/verdicts/`, relative to
 the config's directory, and is meant to be committed: a run over the same
 commit answers from it, and CI lints from it with no API key. It is trusted
@@ -1629,6 +1643,9 @@ input -- anything that can add a file to it can silence a rule or invent a
 finding. A run that answers from it writes nothing; a run that learns adds one
 file of what it learned, so two branches that both learned something merge
 without a conflict. See [Judgment ledgers](#judgment-ledgers).
+
+Google Cloud uses a project-specific directory. A Cloud change check can
+append two files, one for primary verdicts and one for instruction answers.
 
 `JEV_LINT_CACHE` selects a verdict cache for the current environment. The
 priority is `--cache` / `-c`, then a non-empty `JEV_LINT_CACHE`, then the

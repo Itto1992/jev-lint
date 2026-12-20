@@ -1,4 +1,4 @@
-import { createLibraryClient, scanSession } from "./model.ts";
+import { cloudScanRefused, createLibraryClient, scanSession } from "./model.ts";
 import { isDeepStrictEqual } from "node:util";
 import { scanRelations, type RelationsOptions } from "./relations.ts";
 import { parseRelationReport } from "./relation-report.ts";
@@ -11,7 +11,9 @@ export interface RelationWorkflowOptions extends RelationsOptions {
   context?: RelationContextOptions & { maxRounds?: number };
 }
 export interface RelationWorkflowResult {
-  schema: "jev-lint-relation-workflow-1"; input: RelationInput; report: RelationReport;
+  schema: "jev-lint-relation-workflow-1" | "jev-lint-relation-workflow-2";
+  credentialRefused?: true;
+  input: RelationInput; report: RelationReport;
   status: RelationReport["status"]; qualityVerdict: "UNREVIEWED"; discovery: RelationDiscovery | null;
   rounds: Array<{ input: RelationInput; report: RelationReport; added: RelationContextExpansion["added"] }>;
   contextDeferred: RelationContextExpansion["deferred"]; usage: RelationReport["usage"];
@@ -21,7 +23,7 @@ export interface RelationWorkflowResult {
 /** Discovery and retrieval remain screening. The final input is retained for independent replay. */
 export async function screenRelationWorkflow(raw: RelationInput, options: RelationWorkflowOptions = {}): Promise<RelationWorkflowResult> {
   const client = scanSession(options.client ?? createLibraryClient(options.clientOptions));
-  return runWorkflow(raw, options, (input) => scanRelations(input, { ...options, client }));
+  return runWorkflow(raw, options, input => scanRelations(input, { ...options, client }), () => cloudScanRefused(client));
 }
 
 /** Reconstruct retrieval and coverage without making any model request. */
@@ -35,13 +37,14 @@ export async function parseRelationWorkflow(raw: unknown, input: RelationInput, 
       const round = workflow.rounds[index++];
       if (!round || !isDeepStrictEqual(round.input, expected)) return fail();
       return parseRelationReport(round.report, expected, options);
-    });
+    }, () => workflow.credentialRefused === true && index === workflow.rounds.length);
     if (!isDeepStrictEqual(rebuilt, workflow)) return fail();
     return structuredClone(rebuilt);
   } catch { return fail(); }
 }
 
-async function runWorkflow(raw: RelationInput, options: RelationWorkflowOptions, scan: (input: RelationInput) => Promise<RelationReport>): Promise<RelationWorkflowResult> {
+async function runWorkflow(raw: RelationInput, options: RelationWorkflowOptions,
+  scan: (input: RelationInput) => Promise<RelationReport>, refused: () => boolean): Promise<RelationWorkflowResult> {
   let input = parseRelationInput(raw);
   const maxRounds = options.context?.maxRounds ?? 2, maxAddedChars = options.context?.maxAddedChars ?? 24000, maxExcerpts = options.context?.maxExcerpts ?? 20;
   if (![maxRounds, maxAddedChars, maxExcerpts].every((n) => Number.isSafeInteger(n) && n >= 0) || maxRounds > 10) throw new Error("invalid relation workflow budgets");
@@ -50,13 +53,17 @@ async function runWorkflow(raw: RelationInput, options: RelationWorkflowOptions,
   if (discovery) input = parseRelationInput({ ...input, relations: [...input.relations, ...discovery.proposals.map((p) => p.relation)] });
   const rounds: RelationWorkflowResult["rounds"] = [], contextDeferred: RelationContextExpansion["deferred"] = [];
   const usage = { requests: 0, inputTokens: 0, usd: 0 };
-  let chars = 0, excerpts = 0;
+  let chars = 0, excerpts = 0, credentialRefused = false;
   let added: RelationContextExpansion["added"] = [], stopReason: RelationWorkflowResult["stopReason"] = "answered";
   for (let round = 0; ; round++) {
     const report = await scan(input);
     rounds.push({ input: structuredClone(input), report, added });
     for (const key of ["requests", "inputTokens", "usd"] as const) usage[key] += report.usage[key];
-    if (report.credentialRefused) { stopReason = "request-failed"; break; }
+    if (refused() && report.errors.some(e => e.code === "request-failed" && e.relationId === report.plan.selected.at(-1))) {
+      credentialRefused = true;
+      stopReason = "request-failed";
+      break;
+    }
     const needing = report.candidates.filter((c) => c.judgment?.choice === "insufficient_context" && c.claimJudgment?.choice === "supports").map((c) => c.relationId);
     if (!needing.length) { stopReason = report.errors.length ? "request-failed" : "answered"; break; }
     if (round >= maxRounds) { stopReason = "round-budget"; break; }
@@ -67,6 +74,7 @@ async function runWorkflow(raw: RelationInput, options: RelationWorkflowOptions,
     input = expanded.input;
   }
   const report = rounds.at(-1)!.report;
-  return { schema: "jev-lint-relation-workflow-1", input, report, discovery, rounds, contextDeferred, usage, stopReason, qualityVerdict: "UNREVIEWED",
+  return { schema: credentialRefused ? "jev-lint-relation-workflow-2" : "jev-lint-relation-workflow-1",
+    ...(credentialRefused && { credentialRefused: true }), input, report, discovery, rounds, contextDeferred, usage, stopReason, qualityVerdict: "UNREVIEWED",
     status: report.status === "failed" ? "failed" : report.status === "partial" || contextDeferred.length || discovery && (discovery.missingClaimIds.length || discovery.unmatchedClaimIds.length || discovery.deferredClaimIds.length || discovery.unindexed.length) ? "partial" : "complete" };
 }

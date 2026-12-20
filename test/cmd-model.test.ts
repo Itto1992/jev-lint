@@ -1,6 +1,6 @@
 import { strict as assert } from "node:assert";
 import { randomUUID } from "node:crypto";
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, cpSync, rmSync, existsSync, symlinkSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, cpSync, rmSync, existsSync, renameSync, symlinkSync } from "node:fs";
 import { execFileSync, spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -146,6 +146,45 @@ async function installStagedCloudHook() {
   assert.equal((await cli(["init", "--pre-commit", "--cloud-hook", "--json"])).code, 0);
   return git;
 }
+
+await testAsync("cmd-model: a failed Cloud cache write is visible even with a usable verdict", async () => {
+  await project(async () => {
+    await installStagedCloudHook();
+    const args = ["commits", "--staged", "--cloud-hook", "--json", "--cache", "parent/cache"];
+    for (const phase of ["primary", "instructions", "confirmed"]) {
+      let checks = 0, verdicts = 0;
+      if (phase === "primary") writeFileSync("parent", "occupied");
+      globalThis.fetch = async (_, init) => {
+        const { questions } = JSON.parse(String(init?.body));
+        const directive = "instruction" in JSON.parse(questions.q0.instructions);
+        if (directive) {
+          checks++;
+          if (existsSync("parent")) renameSync("parent", "saved");
+          writeFileSync("parent", "occupied");
+        } else verdicts++;
+        const score = phase === "primary" || (directive && phase === "instructions") ? 0.1 : 0.95;
+        return Response.json({ answers: { q0: { type: "noul", noul: score } }, usage: { total_input_tokens: 10, total_output_tokens: 0 } });
+      };
+      const result = await cli(args);
+      assert.equal(result.code, phase === "confirmed" ? 1 : 3, result.log);
+      assert.equal(result.value.cacheWriteFailed, true);
+      assert.equal(result.value.stats.missing, 0);
+      assert.equal(result.value.findings.length, phase === "confirmed" ? 1 : 0);
+      assert.match(result.log, /could not write cache/);
+      assert.equal(verdicts, 1);
+      assert.equal(checks, phase === "primary" ? 0 : 1);
+      rmSync("parent");
+      if (phase !== "primary") {
+        renameSync("saved", "parent");
+        globalThis.fetch = async () => cleanBatch();
+        const resumed = await cli(args);
+        assert.equal(resumed.code, 0, resumed.log);
+        assert.equal(resumed.value.cacheWriteFailed, undefined);
+        rmSync("parent", { recursive: true });
+      }
+    }
+  });
+});
 
 await testAsync("cmd-model: a cached preliminary change cannot block a Cloud hook before its instruction check", async () => {
   await project(async () => {

@@ -76,6 +76,12 @@ is disabled. `beforeSend` runs on every actual transport attempt, and one shared
 client accounts for all rounds. Workflow `usage` sums every round; the final
 relation report's usage describes its own scan only.
 
+A Google Cloud credential refusal ends the workflow at the current round.
+The workflow uses `jev-lint-relation-workflow-2` with `credentialRefused: true`
+and `stopReason: "request-failed"`. Other workflows use `jev-lint-relation-workflow-1`.
+The current reader replays both versions. Each round's `jev-lint-relations-1`
+report remains independently readable with the original report API.
+
 The result retains the final input/report, every round's exact input/report,
 added context, stop reason and retrieval omissions. `parseRelationWorkflow`
 reconstructs discovery and retrieval against the expected original input and
