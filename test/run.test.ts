@@ -1002,10 +1002,14 @@ await testAsync("run: independent attribution jobs can retract unrelated finding
   const restore = stubCloudLogin(cwd);
   try {
     const denied = '{"error":{"code":403,"status":"PERMISSION_DENIED"}}';
-    for (const [cloud, body, expected] of [
-      [false, denied, 2], [false, "Request blocked", 2],
-      [true, denied, 1], [true, "Request blocked", 2], [true, "{}", 2],
-    ] as const) {
+    for (const { cloud, body, denyAt, requests, kept, incomplete } of [
+      { cloud: false, body: denied, denyAt: 1, requests: 2, kept: 1, incomplete: 0 },
+      { cloud: false, body: "Request blocked", denyAt: 1, requests: 2, kept: 1, incomplete: 0 },
+      { cloud: true, body: denied, denyAt: 1, requests: 1, kept: 2, incomplete: 2 },
+      { cloud: true, body: "Request blocked", denyAt: 1, requests: 2, kept: 1, incomplete: 0 },
+      { cloud: true, body: "{}", denyAt: 1, requests: 2, kept: 1, incomplete: 0 },
+      { cloud: true, body: denied, denyAt: 2, requests: 2, kept: 2, incomplete: 1 },
+    ]) {
       let verdicts = 0, pending = false, checks = 0;
       const options = {
         beforeSend: async () => {
@@ -1018,21 +1022,35 @@ await testAsync("run: independent attribution jobs can retract unrelated finding
           const { instructions } = Object.values(questions)[0];
           const attribution = isDirectiveQuestion({ instructions: typeof instructions === "string" ? JSON.parse(instructions) : instructions });
           if (!attribution) verdicts++;
-          else if (++checks === 1) return new Response(body, {
+          else if (++checks === denyAt) return new Response(body, {
             status: 403, headers: { "content-type": body.startsWith("{") ? "application/json" : "text/html" },
           });
           return Response.json({ answers: Object.fromEntries(Object.keys(questions).map(id =>
-            [id, { type: "noul", noul: attribution ? 0.1 : 0.9 }])), usage: { total_input_tokens: 10, total_output_tokens: 0 } });
+            [id, { type: "noul", noul: attribution && denyAt === 1 ? 0.1 : 0.9 }])), usage: { total_input_tokens: 10, total_output_tokens: 0 } });
         },
       } satisfies JevOptions;
       const client = cloud
         ? new Gemini({ ...options, cloudProject: "lint-project", model: "gemini-decision-2" })
         : new Jev({ ...options, apiKey: randomUUID() });
-      const result = await run({ cwd, client, rules: [changeRule()], paths: [], commits: { range: "HEAD" }, cachePath: null });
+      const rules = [changeRule({ nextCheck: "Inspect the diff." })];
+      const result = await run({ cwd, client, rules, paths: [], commits: { range: "HEAD" }, cachePath: null });
       assert.equal(result.errors?.length, 1);
       assert.match(result.errors![0].error, /attribute:.*403/);
-      assert.equal(checks, expected, client.model);
-      assert.equal(result.findings.length, expected === 2 ? 1 : 2, client.model);
+      assert.equal(checks, requests, client.model);
+      assert.equal(result.findings.length, kept, client.model);
+      if (denyAt === 2) assert.equal(result.findings.filter(f => f.violates?.length).length, 1);
+      for (const output of [formatGithub(result), formatPretty(result), formatJson(result)]) {
+        assert.equal(output.match(/instruction check is incomplete/gi)?.length ?? 0, incomplete);
+      }
+      for (const finding of result.findings) {
+        assert.match(finding.nextCheck!, /Inspect the diff/);
+        if (finding.violates?.length || incomplete === 0) assert.equal(finding.nextCheck, "Inspect the diff.");
+        else {
+          assert.match(finding.nextCheck!, /Google Cloud/);
+          assert.match(finding.nextCheck!, /--force/);
+          assert.match(finding.nextCheck!, /force: true/);
+        }
+      }
     }
   } finally { restore(); rmSync(cwd, { recursive: true, force: true }); }
 });
