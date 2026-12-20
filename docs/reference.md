@@ -1551,6 +1551,9 @@ directory so older CLIs leave them intact during compaction. In the
 library, `loadDocumentLedger(dir, client.model)` selects the project's
 model for `replayDocuments(input, ledger)`. Pass `{ model }` as the third
 argument to replay a different project's answers from the same ledger.
+If compaction removes files while a Cloud reader opens them, the reader
+reloads the directory. Repeated changes stop the operation before a live
+scan can resubmit excerpts. Retry once compaction finishes.
 
 `jev-lint ledger compact` folds a ledger's files into one. With
 `--document-manifest`, it prunes obsolete answers to the default question

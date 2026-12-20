@@ -1,6 +1,8 @@
 import { strict as assert } from "node:assert";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import fs, { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { syncBuiltinESMExports } from "node:module";
+import { mock } from "node:test";
 import { tmpdir } from "node:os";
 import { main } from "../src/cli/main.ts";
 import { Jev, type AskClient } from "../src/jev.ts";
@@ -156,6 +158,37 @@ await testAsync("cmd-ledger: Cloud compaction preserves custom questions and old
       if (previous === undefined) delete process.env.JEV_LINT_GOOGLE_CLOUD_PROJECT;
       else process.env.JEV_LINT_GOOGLE_CLOUD_PROJECT = previous;
     }
+  });
+});
+
+await testAsync("cmd-ledger: a Cloud reader sees retained judgments across a concurrent compaction", async () => {
+  await inProject(async cwd => {
+    const dir = join(cwd, "judgments"), input = prepareDocuments(manifest, { cwd });
+    const alpha = "google-cloud:gemini-decision-2@project-alpha", bravo = "google-cloud:gemini-decision-2@project-bravo";
+    const writer = loadDocumentLedger(dir, alpha);
+    for (const model of [alpha, bravo]) await scanDocuments(input, { client: answering("supports", model), ledger: writer });
+    writer.flush();
+    const keep = writer.entries().filter(entry => entry.value.model === bravo).map(entry => entry.key);
+    const list = fs.readdirSync;
+    let remaining = 1;
+    const overlapping = mock.method(fs, "readdirSync", (path: string) => {
+      const names = list(path);
+      if (path === dir && remaining-- > 0) writer.compact({ live: keep });
+      return names;
+    });
+    try {
+      syncBuiltinESMExports();
+      const reader = loadDocumentLedger(dir, bravo);
+      assert.equal(replayDocuments(input, reader).coverage.reused, 1);
+      assert.equal(replayDocuments(input, reader, { model: alpha }).coverage.reused, 0);
+      const client = answering("contradicts", bravo);
+      const report = await scanDocuments(input, { client, ledger: reader });
+      assert.equal(client.spent.calls, 0);
+      assert.equal(report.candidates[0].judgment?.choice, "supports");
+      assert.equal(reader.pendingCount, 0);
+      remaining = 10;
+      assert.throws(() => loadDocumentLedger(dir, bravo), /retry/i);
+    } finally { overlapping.mock.restore(); syncBuiltinESMExports(); }
   });
 });
 

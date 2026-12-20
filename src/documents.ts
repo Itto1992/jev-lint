@@ -48,7 +48,12 @@ function documentNamespace(model?: string | null): string {
   return isCloudModel(model) ? "jev-lint-google-cloud-documents-judgments-1" : DOCUMENT_LEDGER_NAMESPACE;
 }
 export function loadDocumentLedger(dir: string = DEFAULT_DOCUMENT_LEDGER, model?: string | null): DocumentLedger {
-  return Object.assign(Ledger.load(dir, documentNamespace(model), readLedgerValue), { replayModel: model });
+  const namespace = documentNamespace(model);
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const ledger = Ledger.load(dir, namespace, readLedgerValue);
+    if (!isCloudModel(model) || !ledger.changedDuringLoad) return Object.assign(ledger, { replayModel: model });
+  }
+  throw new Error("Cloud document ledger changed repeatedly while reading; retry after compaction finishes");
 }
 
 /**
