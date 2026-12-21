@@ -8,7 +8,7 @@
 import { existsSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { DEFAULT_CACHE_PATH, OLD_CACHE_PATH } from "../cache.ts";
-import { isCloudModel } from "../google-cloud.ts";
+import { CLOUD_ACCESS_TOKEN_ENV, isCloudModel } from "../google-cloud.ts";
 import { CLOUD_HOOK_CACHE_ONLY, applyConfig, findConfig, loadConfig, precommitRules, resolveModelSelection, type Config, type LoadedConfig, type ModelSelection } from "../config.ts";
 import type { Log, Options } from "./args.ts";
 import { selectForRun, type Selection } from "./select.ts";
@@ -164,7 +164,8 @@ function standaloneSelection(opts: Options, directory: string): ModelSelection &
 // A model override can change providers. Keep each named key with its own provider.
 function keyVariable(config: Config, spec: ModelSpec): string | undefined {
   const name = config.apiKeyEnv;
-  if (!name || spec.implicitOpenRouter || (spec.provider === "google" && spec.cloudProject) || isCloudModel(config.model)) return undefined;
+  if (!name || spec.implicitOpenRouter || name.toUpperCase() === CLOUD_ACCESS_TOKEN_ENV) return undefined;
+  if ((spec.provider === "google" && spec.cloudProject) || isCloudModel(config.model)) return undefined;
   // The native clients already read their canonical variables.
   if (name === "GEMINI_API_KEY" || name === "OPENROUTER_API_KEY") return undefined;
   if (API_KEY_VARS.some(key => key === name)) return spec.provider === "jev" ? name : undefined;

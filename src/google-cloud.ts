@@ -7,7 +7,14 @@ import { fromEnv, JevError } from "./jev.ts";
 import { abortable } from "./request-control.ts";
 
 export const CLOUD_MODEL = "gemini-decision-2";
-export const CLOUD_SETUP = "Install gcloud and run gcloud auth application-default login";
+export const CLOUD_ACCESS_TOKEN_ENV = "JEV_LINT_GOOGLE_ACCESS_TOKEN";
+const ADC_SETUP = "Install gcloud and run gcloud auth application-default login";
+const TOKEN_SETUP = `Set ${CLOUD_ACCESS_TOKEN_ENV} to a Google OAuth access token`;
+const validToken = (token: string) => /^[A-Za-z0-9._~+/-]+=*$/.test(token);
+
+export function cloudSetup(): string {
+  return process.env[CLOUD_ACCESS_TOKEN_ENV] === undefined ? ADC_SETUP : TOKEN_SETUP;
+}
 
 export { isCloudModel } from "./jev.ts";
 
@@ -41,6 +48,8 @@ function gcloudPath(): string {
 }
 
 export function cloudCredentialsAvailable(): boolean {
+  const token = process.env[CLOUD_ACCESS_TOKEN_ENV];
+  if (token !== undefined) return validToken(token.trim());
   const config = fromEnv(["CLOUDSDK_CONFIG"]) ?? join(homedir(), ".config", "gcloud");
   const file = fromEnv(["GOOGLE_APPLICATION_CREDENTIALS"]) ?? join(config, "application_default_credentials.json");
   return existsSync(file) && gcloudPath().split(delimiter).some(dir => {
@@ -57,13 +66,13 @@ async function adcToken(timeout: number): Promise<string> {
     const { stdout } = await promisify(execFile)("gcloud", ["auth", "application-default", "print-access-token", "--quiet"],
       { env: { ...process.env, PATH: path }, timeout, maxBuffer: 64 * 1024 });
     const token = stdout.trim();
-    if (/^[A-Za-z0-9._~+/-]+=*$/.test(token)) return token;
+    if (validToken(token)) return token;
   } catch (err) {
     if (err instanceof Error && "killed" in err && err.killed) {
       throw new JevError("Google Cloud credential lookup timed out", { kind: "transient" });
     }
   }
-  throw new JevError(CLOUD_SETUP, { kind: "auth" });
+  throw new JevError(ADC_SETUP, { kind: "auth" });
 }
 
 export interface CloudAuthorization {
@@ -73,9 +82,14 @@ export interface CloudAuthorization {
 }
 
 export function cloudAuthorization(project: string, lookupTimeoutMs = 15_000) {
+  const supplied = process.env[CLOUD_ACCESS_TOKEN_ENV]?.trim();
   let pending: Promise<string> | undefined;
   return async (signal?: AbortSignal): Promise<CloudAuthorization> => {
     signal?.throwIfAborted();
+    if (supplied !== undefined) {
+      if (!validToken(supplied)) throw new JevError(TOKEN_SETUP, { kind: "auth" });
+      return { headers: { authorization: `Bearer ${supplied}` } };
+    }
     const current = pending ??= adcToken(lookupTimeoutMs).catch(err => {
       pending = undefined;
       throw err;
