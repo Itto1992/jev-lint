@@ -1404,6 +1404,12 @@ produce different verdicts, `jev-lint-run-3` stores each score with the
 instruction answers for that score. Replay selects the pair at the requested
 cutoff using the same rule as a live check.
 
+The gap table and `replay --labels` use each valid whole-change score
+saved as the primary answer, even if an instruction check was interrupted.
+Changing the replay cutoff can change the reported findings while the
+sample for fitting stays the same. For repeated calibration runs, replay
+uses the mean of the recorded passes.
+
 Upgrade replay workers before upgrading the CLI that writes the records.
 A credential refusal can produce `jev-lint-run-2` records for changes
 even with an API key and a custom Jev proxy. The current reader accepts
