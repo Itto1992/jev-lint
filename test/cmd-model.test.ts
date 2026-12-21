@@ -1104,6 +1104,30 @@ await testAsync("cmd-model: a supplied token's 401 stops pending sends before th
   });
 });
 
+await testAsync("cmd-model: a supplied token keeps independent findings unless a broken 403 confirms a refusal", async () => {
+  await project(async () => {
+    stubGcloud("exit 1");
+    process.env.JEV_LINT_GOOGLE_ACCESS_TOKEN = randomUUID();
+    writeFileSync("src/b.ts", "export function double(x: number) { return x * 3; }\n");
+    for (const challenge of ["", 'Bearer error="invalid_token"', 'Bearer error="insufficient_scope"']) {
+      let sent = 0;
+      globalThis.fetch = async () => {
+        if (++sent === 1) return new Response(new ReadableStream({
+          start(controller) { controller.error(new Error("interrupted")); },
+        }), { status: 403, headers: challenge ? { "www-authenticate": challenge } : {} });
+        return Response.json({ answers: { q0: { type: "noul", noul: 1 } }, usage: { total_input_tokens: 10, total_output_tokens: 0 } });
+      };
+      const result = await cli([...cloudArgs, "--model", cloudModel, "--concurrency", "1", "--force", "--fail-on", "warning"]);
+      assert.equal(sent, challenge ? 1 : 2);
+      assert.equal(result.code, challenge ? 3 : 1);
+      assert.equal(result.value.stats.missing, challenge ? 2 : 1);
+      assert.equal(result.value.stats.reported, challenge ? 0 : 1);
+      assert.match(JSON.stringify(result.value), /HTTP 403/);
+    }
+    assert.equal(existsSync("calls"), false);
+  });
+});
+
 await testAsync("cmd-model: Google Cloud authentication failures keep the token private and never retry with ADC", async () => {
   await project(async () => {
     stubGcloud("exit 1");
