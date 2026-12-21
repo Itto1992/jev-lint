@@ -71,6 +71,14 @@ and explanations. Once a provider reports a credential refusal, pending
 sends and retries stop for the rest of that run. Answers already in flight
 are retained.
 
+For Google Cloud, a 403 stops pending requests for the current credential
+when the API reports `PERMISSION_DENIED` or `UNAUTHENTICATED`, or a Bearer
+challenge reports `invalid_token` or `insufficient_scope`. A Bearer refusal
+still applies if the body cannot be read. Without this evidence, a failed
+body read only fails that request, so a single blocked input cannot cancel
+checks on other files. A late 403 for a superseded ADC token leaves the
+replacement token available.
+
 For a Jev proxy selected with `baseUrl`, a single `run` or `scan` uses the
 same credential and endpoint for its requests. A 401, a 402, or a 403
 whose `WWW-Authenticate` Bearer challenge names `invalid_token` or

@@ -1382,9 +1382,11 @@ in the cache's `.jev-lint-refresh/`. For each key, the highest reservation
 with a saved verdict wins, regardless of clock skew or completion order.
 This ordering covers writers sharing that directory. Independent copies
 can reserve the same number, so a unique ID breaks ties when merging them.
-A fresh checkout continues from the highest saved number. If registration
-fails, check write access and retry. If initialization was interrupted
-and the directory is empty, remove it once all forced checks have stopped.
+A fresh checkout continues from the highest saved number. The first
+writer publishes the counter directory and its initial marker together.
+If an interrupted initialization left the directory empty, the next
+forced check recreates it. If registration fails, check write access
+and retry.
 
 Once the whole change reaches the cutoff, one instruction at or above it
 confirms the finding. Clearing it requires every instruction to score below

@@ -117,6 +117,25 @@ await testAsync("cache: a fresh checkout continues Cloud refreshes after the las
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+await testAsync("cache: an interrupted first refresh recovers without losing a later reservation", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "jev-interrupted-refresh-"));
+  try {
+    writeVersion(dir, "stored", "2099-10-01T00:00:01Z", 0.9, 15, [0.9]);
+    mkdirSync(join(dir, ".jev-lint-refresh"));
+    const first = Cache.load(dir), second = Cache.load(dir);
+    const delayed = await first.startInstructionRefresh();
+    const fresh = await second.startInstructionRefresh();
+    second.set("item", { value: 0.1, kind: "noul", confidence: null }, fresh);
+    assert.ok(second.save());
+    first.set("item", { value: 0.8, kind: "noul", confidence: null }, delayed);
+    assert.ok(first.save());
+    Ledger.load(dir, CACHE_SCHEMA, readCacheEntry).compact();
+    const recovered = Cache.load(dir);
+    assert.equal(recovered.get("item", "noul")?.value, 0.1);
+    assert.equal(recovered.getAttribution("item", "context", 1), null);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("cache: an ordinary retry cannot displace a reserved Cloud verdict in either save order", () => {
   for (const forcedFirst of [true, false]) {
     const dir = mkdtempSync(join(tmpdir(), "jev-forced-first-"));

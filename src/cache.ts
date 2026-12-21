@@ -39,7 +39,7 @@
  *     not in a build-artifact directory.
  */
 import { createHash, randomUUID } from "node:crypto";
-import { lstatSync, mkdirSync, readdirSync, renameSync, statSync } from "node:fs";
+import { lstatSync, mkdirSync, readdirSync, renameSync, rmdirSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import { Ledger, compareOrder, isLedgerTime, type Resolved } from "./ledger.ts";
@@ -281,6 +281,31 @@ function mergeScores(base: CachedAttribution, previous: CachedAttribution): Cach
   return { digest: base.digest, values, orders };
 }
 
+function initializeRefreshCounter(counter: string): void {
+  const existing = lstatSync(counter, { throwIfNoEntry: false });
+  if (existing) {
+    if (!existing.isDirectory()) throw new Error("invalid counter directory");
+    try {
+      if (readdirSync(counter).length) return;
+      rmdirSync(counter);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === "ENOTEMPTY" || code === "EEXIST") return;
+      if (code !== "ENOENT") throw err;
+    }
+  }
+
+  const staging = `${counter}-${randomUUID()}`;
+  mkdirSync(staging);
+  try {
+    mkdirSync(join(staging, "0"));
+    renameSync(staging, counter);
+  } catch (err) {
+    rmSync(staging, { recursive: true, force: true });
+    if (!lstatSync(counter, { throwIfNoEntry: false })?.isDirectory()) throw err;
+  }
+}
+
 /**
  * The verdict cache over a {@link Ledger} directory. Since 0.10 the cache is a
  * directory of append-only files rather than one file rewritten whole: a run
@@ -341,13 +366,7 @@ export class Cache {
     const counter = join(this.path, ".jev-lint-refresh");
     try {
       mkdirSync(this.path, { recursive: true });
-      try {
-        mkdirSync(counter);
-        mkdirSync(join(counter, "0"));
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
-        if (!lstatSync(counter).isDirectory()) throw new Error("invalid counter directory");
-      }
+      initializeRefreshCounter(counter);
       for (let attempt = 0; attempt < 12; attempt++) {
         if (attempt) await wait(5);
         const markers = readdirSync(counter, { withFileTypes: true });
