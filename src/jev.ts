@@ -419,7 +419,7 @@ export class Jev implements AskClient {
     return this.forbiddenKind(response, body, challenged);
   }
 
-  get customJevProxy(): boolean {
+  protected get customJevProxy(): boolean {
     return this.endpointIdentity === this.baseUrl && this.baseUrl !== DEFAULT_BASE_URL;
   }
 

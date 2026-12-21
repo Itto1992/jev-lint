@@ -15,7 +15,7 @@
  * at once, instead of once per rule per file.
  */
 import { isAbsolute, join } from "node:path";
-import { Jev, JevError, mapLimit, requestSession, DEFAULT_CONCURRENCY, type AskClient } from "./jev.ts";
+import { JevError, mapLimit, requestSession, DEFAULT_CONCURRENCY, type AskClient } from "./jev.ts";
 import { createLibraryClient, createModelClient, isGoogleSelection, modelCachePath, modelRules } from "./model.ts";
 import { resolveModel } from "./config.ts";
 import { assertCloudCacheModel, isCloudModel } from "./google-cloud.ts";
@@ -37,7 +37,7 @@ import { commitSubjects, squashSubjects, stagedSubjects } from "./commits.ts";
 import { findTextFiles, textSubjects } from "./text.ts";
 import { FileIndex, isExcludedBy, tryReadFile } from "./files.ts";
 import { resolvePolicySource, type PolicySource } from "./policy-source.ts";
-import { COMPETING_RUN_SCHEMA, INSTRUCTION_RUN_SCHEMA, type InstructionVerdict } from "./types.ts";
+import { COMPETING_RUN_SCHEMA, INSTRUCTION_RUN_SCHEMA, type InstructionScores, type InstructionVerdict } from "./types.ts";
 import type {
   CustomLanguages,
   Answer,
@@ -537,7 +537,6 @@ export async function run({
     ? await cache.startInstructionRefresh() : { instructionGeneration: 0 };
   const jev: AskClient = client ?? createLibraryClient({ apiKey, model, ...requestControls });
   const requests = requestSession(jev);
-  const proxy = jev instanceof Jev && jev.customJevProxy;
   const errors: RunError[] = [];
   let refusalReported = false;
   const reportFailure: ReportFailure = (batch, subjects, error, phase) => {
@@ -642,25 +641,32 @@ export async function run({
 
   const gateOptions = { cutoffs, unsureBelow, loose };
   let gated = gate(results, gateOptions);
-  if (cloud || requests.refused) {
-    for (const f of gated.all) if (f.change) f.instructionScores = null;
-  }
+  const instructionScores = new Map<Finding, InstructionScores>();
   const forReplay = cloud && recordInstructions
     ? gated.all.filter(f => f.change && !f.reported && f.value != null) : [];
   if (gated.findings.length || forReplay.length) {
-    const shared = requests.refused || cloud || proxy ? requests : null;
     const changes = (cloud || requests.refused) && !scope && results.some(r => r.cached && r.subject.rule.subject === "change")
       ? planFor((cloud ? [...wanted.values()].map(group => group[0]!) : keyed).filter(s => s.rule.subject === "change")) : batches;
     const evidence = cloud ? { model: cloudModel, cache, scope, force, wanted, gateOptions } : null;
     for (const candidates of [gated.findings, forReplay]) {
-      if (candidates.length) await attributeFindings(candidates, changes, jev, shared, reportFailure, evidence);
+      if (candidates.length) await attributeFindings(candidates, changes, requests, instructionScores, reportFailure, evidence);
     }
-    // Re-derived rather than patched by hand: the attribution pass can
-    // retract a finding, and `collect` is what turns the findings array back
-    // into the lists and the counts a report reads (see gate.ts).
-    gated = collect(gated.all, gateOptions);
   }
   const cacheWriteFailed = cloud && !saveVerdicts();
+  if (explain && !requests.refused) await explainFindings(gated.all.filter(f => f.reported), batches, requests, reportFailure);
+  if (cloud || requests.refused) {
+    for (const finding of gated.all) {
+      if (!finding.change) continue;
+      finding.instructionScores = instructionScores.get(finding) ?? null;
+      if (!finding.reported || finding.violates?.length) continue;
+      finding.category = "advisory";
+      const retry = cloud
+        ? "The Google Cloud instruction check is incomplete. Rerun to complete it or use --force (force: true in JavaScript) to refresh all verdicts."
+        : "The instruction check is incomplete. Restore access and rerun with --force (force: true in JavaScript).";
+      finding.nextCheck = finding.nextCheck ? `${finding.nextCheck} ${retry}` : retry;
+    }
+  }
+  if (instructionScores.size || requests.refused) gated = collect(gated.all, gateOptions);
   if (competing.size) for (const finding of gated.all) {
     const context = competing.get(findingIdentity(finding));
     if (!context || finding.value === null) continue;
@@ -670,7 +676,6 @@ export async function run({
     finding.instructionScores ??= current.instructionScores;
     finding.instructionAlternatives = verdicts.filter(v => v !== current);
   }
-  if (explain && !requests.refused) await explainFindings(gated.findings, batches, requests, reportFailure);
   // Attached by identity rather than by position: `gate` happens to map 1:1
   // over its input, and relying on that is the same coupling that once
   // attributed every answer to the wrong subject.
@@ -877,8 +882,8 @@ function buildDirectiveQuestion(directive: Directive, id: string): Question {
 async function attributeFindings(
   findings: Finding[],
   batches: Batch[],
-  client: AskClient,
-  shared: ReturnType<typeof requestSession> | null,
+  jev: ReturnType<typeof requestSession>,
+  instructionScores: Map<Finding, InstructionScores>,
   report: ReportFailure,
   cloud: {
     model: string; cache: Cache; scope: StrictCacheScope | null; force: boolean;
@@ -908,7 +913,7 @@ async function attributeFindings(
       Object.assign(finding, decide(twin, answer, cloud.gateOptions));
     }
     const values = chosen.instructionScores;
-    if (cloud || shared?.refused) finding.instructionScores = values;
+    instructionScores.set(finding, values);
     if (!finding.reported) return;
     const at = finding.at;
     const violates = directives.flatMap(({ file, line, breadcrumb, body }, i) => {
@@ -921,12 +926,6 @@ async function attributeFindings(
       finding.messageId = "review";
       finding.reported = false;
       delete finding.nextCheck;
-    } else if (cloud || shared?.refused) {
-      finding.category = "advisory";
-      const retry = cloud
-        ? "The Google Cloud instruction check is incomplete. Rerun to complete it or use --force (force: true in JavaScript) to refresh all verdicts."
-        : "The instruction check is incomplete. Restore access and rerun with --force.";
-      finding.nextCheck = finding.nextCheck ? `${finding.nextCheck} ${retry}` : retry;
     }
   };
 
@@ -984,9 +983,7 @@ async function attributeFindings(
         if (item.pending.some(v => v.instructionScores[i] === null)) questions[`${subject.id}-a${i}`] = q;
       });
     }
-    if (!pending.length) return;
-    const jev = shared ?? requestSession(client);
-    if (jev.refused) return;
+    if (!pending.length || jev.refused) return;
     let result: Awaited<ReturnType<typeof jev.askBatch>>;
     try {
       result = await jev.askBatch(batch.state, questions);
