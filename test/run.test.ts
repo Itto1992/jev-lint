@@ -10,7 +10,7 @@ import { evalCorpus } from "../src/evals.ts";
 import { undeclared } from "../src/rules.ts";
 import { SHIPPED_CUSTOM_LANGUAGES } from "../src/types.ts";
 import { decide, blocks, gate } from "../src/gate.ts";
-import { Jev, JevError, type JevOptions } from "../src/jev.ts";
+import { DEFAULT_BASE_URL, Jev, JevError, type JevOptions } from "../src/jev.ts";
 import { Gemini } from "../src/gemini.ts";
 import { Clef } from "../src/clef.ts";
 import { OpenRouter } from "../src/openrouter.ts";
@@ -1072,7 +1072,77 @@ await testAsync("run: a request-local proxy failure leaves later directive attri
   } finally { rmSync(cwd, { recursive: true, force: true }); }
 });
 
-await testAsync("run: explicit proxy refusals during attribution stop pending checks and explanations", async () => {
+await testAsync("run: an ordinary Jev proxy cache hit uses the whole change until a forced instruction check", async () => {
+  const { run } = await import("../src/run.ts");
+  const cwd = changeFixture();
+  try {
+    let sends = 0, refused = true;
+    const client = new Jev({ apiKey: randomUUID(), baseUrl: "https://proxy.example.org", fetch: async (_, init) => {
+      sends++;
+      const questions: Record<string, Question> = JSON.parse(String(init?.body)).questions;
+      const directive = isDirectiveQuestion(Object.values(questions)[0]);
+      if (directive && refused) return new Response(null, { status: 401 });
+      const answers = Object.fromEntries(Object.keys(questions).map(id => [id, { type: "noul", noul: directive ? 0.1 : 0.9 }]));
+      return Response.json({ answers });
+    } });
+    const options = { cwd, client, rules: [changeRule({ severity: "error" })], paths: [], commits: { range: "HEAD" },
+      cachePath: join(cwd, "verdicts") };
+    const interrupted = await run(options);
+    assert.equal(interrupted.stats.advisories, 1);
+    const sent = sends;
+    refused = false;
+    const cached = await run(options);
+    assert.equal(cached.cachedCount, 1);
+    assert.equal(sends, sent);
+    assert.ok(blocks(cached.findings, "error"));
+    const refreshed = await run({ ...options, force: true });
+    assert.equal(refreshed.stats.reported, 0);
+    assert.equal(refreshed.stats.missing, 0);
+    assert.equal(refreshed.errors?.length, 0);
+  } finally { rmSync(cwd, { recursive: true, force: true }); }
+});
+
+for (const scenario of ["missing", "confirmed", "cached"] as const) {
+  await testAsync(`run: a refused explanation leaves only confirmed instruction violations blocking (${scenario})`, async () => {
+    const { run, buildRecord } = await import("../src/run.ts");
+    const { cmdReplay } = await import("../src/cli/cmd-replay.ts");
+    const { parseArgs } = await import("../src/cli/args.ts");
+    const cwd = changeFixture();
+    try {
+      const change = changeRule({ severity: "error" });
+      const message = commitRule({ severity: "info", explain: { a: "Unsupported", b: "Overstated" } });
+      let checks = 0, explanations = 0;
+      const client = new Jev({ apiKey: randomUUID(), baseUrl: "https://proxy.example.org", fetch: async (_, init) => {
+        const questions: Record<string, Question> = JSON.parse(String(init?.body)).questions;
+        const [id, q] = Object.entries(questions)[0];
+        if (q.type === "choice") {
+          explanations++;
+          return new Response(null, { status: 403, headers: { "www-authenticate": 'Bearer error="invalid_token"' } });
+        }
+        if (isDirectiveQuestion(q)) {
+          checks++;
+          return Response.json({ answers: { [id]: { type: "noul", noul: scenario === "confirmed" ? 0.9 : 0.1 } } });
+        }
+        return Response.json({ answers: Object.fromEntries(Object.keys(questions).map(key => [key, { type: "noul", noul: 0.9 }])) });
+      } });
+      const options = { cwd, client, paths: [], commits: { range: "HEAD" }, cachePath: join(cwd, scenario) };
+      if (scenario === "cached") await run({ ...options, rules: [change] });
+      const result = await run({ ...options, rules: [change, message], explain: true });
+      const confirmed = scenario === "confirmed";
+      assert.equal(checks, 1);
+      assert.equal(explanations, 1);
+      assert.equal(result.cachedCount, scenario === "cached" ? 1 : 0);
+      assert.equal(blocks(result.findings, "error"), confirmed, scenario);
+      assert.equal(result.stats.advisories ?? 0, confirmed ? 0 : 1);
+      const path = join(cwd, "replay.json");
+      writeFileSync(path, JSON.stringify(buildRecord(result, { arm: null, cutoffs: {}, unsureBelow: null })));
+      const opts = parseArgs([path, "--no-config", "--json", "--fail-on", "error"], { color: false });
+      assert.equal(cmdReplay(opts, () => {}, () => {}), confirmed ? 1 : 3);
+    } finally { rmSync(cwd, { recursive: true, force: true }); }
+  });
+}
+
+for (const route of ["native", "proxy"]) await testAsync(`run: explicit ${route} refusals during attribution stop pending checks and explanations`, async () => {
   const { run, buildRecord } = await import("../src/run.ts");
   const { cmdReplay } = await import("../src/cli/cmd-replay.ts");
   const { parseArgs } = await import("../src/cli/args.ts");
@@ -1084,7 +1154,7 @@ await testAsync("run: explicit proxy refusals during attribution stop pending ch
     for (const status of [403, 401, 402]) {
       let checks = 0, explanations = 0;
       const client = new Jev({
-        apiKey: randomUUID(), baseUrl: "https://proxy.example.org",
+        apiKey: randomUUID(), baseUrl: route === "proxy" ? "https://proxy.example.org" : DEFAULT_BASE_URL,
         beforeSend: async ({ request }) => {
           if (request === 4) await new Promise<void>(resolve => setImmediate(resolve));
         },
@@ -1781,7 +1851,7 @@ await testAsync("run: Cloud rechecks stale, incomplete or invalid cached directi
   } finally { rmSync(cwd, { recursive: true, force: true }); }
 });
 
-await testAsync("run: independent attribution jobs can retract unrelated findings unless Cloud credentials were refused", async () => {
+await testAsync("run: independent attribution jobs can retract unrelated findings unless the provider refused credentials", async () => {
   const { run } = await import("../src/run.ts");
   const cwd = tempRepo([
     { message: "First", files: { "AGENTS.md": AGENTS_MD, "a.ts": "export const a = 1;" } },
@@ -1791,7 +1861,7 @@ await testAsync("run: independent attribution jobs can retract unrelated finding
   try {
     const denied = '{"error":{"code":403,"status":"PERMISSION_DENIED"}}';
     for (const { cloud, body, denyAt, requests, kept, incomplete } of [
-      { cloud: false, body: denied, denyAt: 1, requests: 2, kept: 1, incomplete: 0 },
+      { cloud: false, body: denied, denyAt: 1, requests: 1, kept: 2, incomplete: 2 },
       { cloud: false, body: "Request blocked", denyAt: 1, requests: 2, kept: 1, incomplete: 0 },
       { cloud: true, body: denied, denyAt: 1, requests: 1, kept: 2, incomplete: 2 },
       { cloud: true, body: "Request blocked", denyAt: 1, requests: 2, kept: 1, incomplete: 1 },
@@ -1836,7 +1906,8 @@ await testAsync("run: independent attribution jobs can retract unrelated finding
         assert.match(finding.nextCheck!, /Inspect the diff/);
         if (finding.violates?.length || incomplete === 0) assert.equal(finding.nextCheck, "Inspect the diff.");
         else {
-          assert.match(finding.nextCheck!, /Google Cloud/);
+          if (cloud) assert.match(finding.nextCheck!, /Google Cloud/);
+          else assert.doesNotMatch(finding.nextCheck!, /Google Cloud/);
           assert.match(finding.nextCheck!, /--force/);
           assert.match(finding.nextCheck!, /force: true/);
         }

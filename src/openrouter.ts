@@ -43,7 +43,7 @@ export class OpenRouter extends Jev {
     this.nativeModel = model; this.billing = billing; this.intervalMs = interval;
   }
   override get usd(): number { return this.billing?.usd ?? 0; }
-  override get customJevProxy(): boolean { return false; }
+  protected override get customJevProxy(): boolean { return false; }
   override get endpointIdentity(): string { return OPENROUTER_ENDPOINT; }
   protected override estimateUsd(tokens: number): number { return tokens / 1_000_000 * (OPENROUTER_MODELS[this.nativeModel]?.inputUsdPerMillion ?? 0.1); }
   protected override measuredUsd(_tokens: number, usage: unknown): number {

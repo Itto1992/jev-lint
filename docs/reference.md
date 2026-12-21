@@ -1437,10 +1437,18 @@ results, `--json` includes `cacheWriteFailed: true`. A blocking finding
 still exits `1`. An otherwise successful check exits `3`. For other providers,
 the CLI logs cache write failures to stderr and keeps the verdict exit code.
 
-When a [custom Jev proxy rejects the credential](audit-api.md), the runner
-keeps confirmed violations and marks changes awaiting instruction checks
-as advisory. A recording with interrupted instruction checks uses
-`jev-lint-run-2`. Restore access and use `--force` to check the changes again.
+If the provider [rejects the credential](audit-api.md), the runner stops
+pending requests. This applies during the initial verdicts, instruction
+checks and explanations. A change with a confirmed instruction violation
+can still block the run. A change awaiting confirmation is advisory, even
+when its whole-change verdict came from the cache.
+
+Outside Google Cloud, including with a custom Jev proxy, the ordinary
+cache stores only the whole-change verdict. On a later run without a
+credential refusal, an ordinary cache hit uses that verdict alone. It can
+block at the rule's cutoff without another request, even if the previous
+instruction check was interrupted. After restoring access, use `--force`
+(`force: true` in JavaScript) to check the instructions again.
 
 For Google Cloud, the cache retains each answered instruction, even when
 a later request fails. Concurrent checks of the same change with the same
@@ -1466,10 +1474,8 @@ and the directory is empty, remove it once all forced checks have stopped.
 Once the whole change reaches the cutoff, one instruction at or above it
 confirms the finding. Clearing it requires every instruction to score below
 the cutoff. An inconclusive change appears as an advisory with recovery steps
-in `nextCheck`. This also applies when an initial credential refusal on
-another provider prevents the instruction check. Restore access and rerun
-to complete the checks. Use `--force` (`force: true` in JavaScript) to
-refresh all verdicts.
+in `nextCheck`. For Google Cloud, rerun to complete the checks or use
+`--force` (`force: true` in JavaScript) to refresh all verdicts.
 
 When recording Cloud changes, `--record` (`recordInstructions: true` in
 JavaScript) also checks instructions for changes below the cutoff. This
@@ -1479,9 +1485,14 @@ inconclusive instruction check as missing. Single-verdict records with
 instruction scores use `jev-lint-run-2`. When concurrent first checks
 produce different verdicts, `jev-lint-run-3` stores each score with the
 instruction answers for that score. Replay selects the pair at the requested
-cutoff using the same rule as a live check. The current reader supports all
-three versions, including `jev-lint-run-1`. Earlier readers reject unknown
-versions.
+cutoff using the same rule as a live check.
+
+Upgrade replay workers before upgrading the CLI that writes the records.
+A credential refusal can produce `jev-lint-run-2` records for changes
+even with an API key and a custom Jev proxy. The current reader accepts
+all three versions, including `jev-lint-run-1`. Earlier readers exit `2`
+on unknown versions. If you roll back, keep the producing CLI available
+to replay those records.
 
 These checks do not detect an attacker-influenced answer that fits the schema.
 Reviewed content can contain instructions intended to manipulate the model;

@@ -66,14 +66,19 @@ A rejected authorization prevents sending. Cancellation
 interrupts pacing, authorization, transport, and retry waits. A custom `AskClient`
 must implement its own outbound controls and supply `endpointIdentity` to `scan`.
 
+Each `run` shares one request session across verdicts, instruction checks
+and explanations. Once a provider reports a credential refusal, pending
+sends and retries stop for the rest of that run. Answers already in flight
+are retained.
+
 For a Jev proxy selected with `baseUrl`, a single `run` or `scan` uses the
 same credential and endpoint for its requests. A 401, a 402, or a 403
 whose `WWW-Authenticate` Bearer challenge names `invalid_token` or
 `insufficient_scope` stops pending sends and retries across that run.
-The runner keeps answers already in flight. A 403 without either Bearer
-error affects only its own request, so a content filter can reject one
-batch while independent checks continue. Start a new run after restoring
-access and use `force: true` to refresh cached verdicts.
+A 403 without either Bearer error affects only its own request, so a
+content filter can reject one batch while independent checks continue.
+Start a new run after restoring access and use `force: true` to refresh
+cached verdicts.
 
 Budgets are client-wide. Request count, estimated input tokens and estimated cost
 are reserved synchronously before awaiting authorization, so concurrent requests
