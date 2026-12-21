@@ -1558,8 +1558,10 @@ await testAsync("run: the active Cloud cutoff decides when a competing incomplet
     const record = buildRecord(low, { arm: null, cutoffs: {}, unsureBelow: null });
     writeFileSync(path, JSON.stringify(record));
     assert.equal(replay(0.5).code, 1);
-    assert.equal(replay(0.8).code, 3);
-    assert.equal(replay(0.8).stats.missing, 1);
+    const pending = replay(0.8);
+    assert.equal(pending.code, 3);
+    assert.equal(pending.stats.missing, 1);
+    assert.deepEqual(pending.gaps[0].values, [0.6]);
     assert.equal(replay(0.96).code, 0);
     const invalid = JSON.parse(JSON.stringify(record));
     invalid.answers[0].instructionAlternatives = [];

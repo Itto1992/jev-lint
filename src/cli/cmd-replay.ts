@@ -6,7 +6,7 @@ import { gapReport } from "../calibrate.ts";
 import { decide, collect, blocks } from "../gate.ts";
 import { isUsableAnswer, validInstructionScores } from "../questions.ts";
 import { selectInstructionVerdict } from "../cache.ts";
-import { cutoffFor, scaleOf } from "../rules.ts";
+import { scaleOf } from "../rules.ts";
 import { formatPretty, formatJson, formatGithub, formatGaps } from "../report.ts";
 import { COMPETING_RUN_SCHEMA, INSTRUCTION_RUN_SCHEMA, type Answer, type Finding, type InstructionVerdict, type Rule, type Subject } from "../types.ts";
 import type { Options, Log } from "./args.ts";
@@ -79,7 +79,7 @@ export function cmdReplay(opts: Options, out: Log, log: Log): number {
       return 2;
     }
   }
-  const results = record.answers.map((a: any) => ({
+  const results: { subject: Subject; answer: Answer | null }[] = record.answers.map((a: any) => ({
     subject: {
       rule: (a.ruleKey ? byKey.get(a.ruleKey) : byId.get(a.rule)?.[0]) as Rule,
       file: a.file,
@@ -93,26 +93,29 @@ export function cmdReplay(opts: Options, out: Log, log: Log): number {
 
   const cutoffs = { ...(record.cutoffs ?? {}), ...opts.at };
   const options = { cutoffs, unsureBelow: opts.unsureBelow ?? record.unsureBelow, loose: opts.loose };
-  const all = results.map(({ subject, answer }: { subject: Subject; answer: Answer | null }, i: number) => {
+  const recorded = results.map(({ subject, answer }) => decide(subject, answer, options));
+  const all = recorded.map((original, i): Finding => {
+    const { subject, answer } = results[i];
+    if (subject.rule.subject !== "change" || !answer) return original;
     const row = record.answers[i];
+    let finding = original;
     let scores = row.instructionScores;
-    if (competing && subject.rule.subject === "change" && answer &&
+    if (competing &&
       !(row.instructionVerdictCount === 1 && Array.isArray(row.instructionAlternatives) && !row.instructionAlternatives.length)) {
-      const selected = replayVerdict(row, answer, subject.rule, cutoffFor(subject.rule, cutoffs));
+      const selected = replayVerdict(row, answer, subject.rule, original.at);
       if (!selected) return decide(subject, null, options);
-      answer = { value: selected.value, confidence: selected.confidence, kind: answer.kind };
+      finding = decide(subject, { value: selected.value, confidence: selected.confidence, kind: answer.kind }, options);
       scores = selected.instructionScores;
     }
-    const finding = decide(subject, answer, options);
-    if (!finding.reported || subject.rule.subject !== "change" || (!withInstructions && scores === undefined)) return finding;
+    if (!finding.reported || (!withInstructions && scores === undefined)) return finding;
     if (!validInstructionScores(scores) || (withInstructions && scores.length !== row.instructionCount)) {
       return decide(subject, null, options);
     }
     if (!scores.some(value => value !== null && value >= finding.at)) {
       if (scores.includes(null)) return decide(subject, null, options);
-      finding.reported = false;
-      finding.messageId = "review";
-      delete finding.nextCheck;
+      const review: Finding = { ...finding, reported: false, messageId: "review" };
+      delete review.nextCheck;
+      return review;
     }
     return finding;
   });
@@ -121,7 +124,7 @@ export function cmdReplay(opts: Options, out: Log, log: Log): number {
   const result = {
     ...gated,
     rules,
-    subjects: results.map((r: any) => ({ rule: r.subject.rule })) as Subject[],
+    subjects: results.map(r => ({ rule: r.subject.rule })) as Subject[],
     spent: record.spent,
     cachedCount: 0,
   };
@@ -131,7 +134,7 @@ export function cmdReplay(opts: Options, out: Log, log: Log): number {
   // exactly as calibrate did when it printed them -- scoring one pass here
   // would make a replayed table disagree with the one the cutoff came from.
   const passes: Finding[][] = Array.isArray(record.passes) ? record.passes : [];
-  const analysed = passes.length > 0 ? mergeRuns(passes) : (gated.all as Finding[]);
+  const analysed = passes.length > 0 ? mergeRuns(passes) : recorded;
   const gaps = gapReport(analysed, rules, { cutoffs });
   const trailer = [
     `replayed ${record.answers.length} recorded answer(s) from ${record.recorded} (model ${record.model ?? "unknown"}), 0 requests`,
