@@ -9,7 +9,7 @@ import { resolveContext } from "../src/cli/context.ts";
 import { selectForRun } from "../src/cli/select.ts";
 import { resolveTargets } from "../src/cli/targets.ts";
 import { test, testAsync } from "./harness.ts";
-import { noulRule } from "./builders.ts";
+import { changeRule, noulRule } from "./builders.ts";
 
 test("cli: a bare config rule warns while a qualified rule selects quietly", () => {
   const shipped = join(realpathSync("."), "rules");
@@ -357,6 +357,34 @@ await testAsync("cli: init writes the starter config once, and replay refuses wh
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+await testAsync("cli: replay fits the recorded change scores even when an instruction check is incomplete", async () => {
+  const { cmdReplay } = await import("../src/cli/cmd-replay.ts");
+  const dir = mkdtempSync(join(tmpdir(), "jev-replay-fit-"));
+  try {
+    const rule = changeRule();
+    const record = join(dir, "run.json"), labels = join(dir, "labels.json");
+    const change = (file: string, value: number) => ({
+      rule: rule.id, file, line: 1, endLine: 1, kind: "noul", value, confidence: null,
+      instructionCount: 2, instructionScores: [0.1, null],
+    });
+    writeFileSync(record, JSON.stringify({
+      schema: "jev-lint-run-2", rules: [rule], answers: [change("bad", 0.8), change("clean", 0.2)], spent: {},
+    }));
+    writeFileSync(labels, JSON.stringify({ bad: [{ line: 1, label: "bad" }], clean: [{ line: 1, label: "clean" }] }));
+    for (const [cutoff, missing] of [[0.5, 1], [0.9, 0]]) {
+      const args = parseArgs([record, "--json", "--labels", labels, "--at", `${rule.id}=${cutoff}`], { color: false });
+      const log: string[] = [];
+      let output = "";
+      const code = cmdReplay(args, line => { output += line; }, line => log.push(line));
+      const result = JSON.parse(output);
+      assert.equal(code, missing ? 3 : 0);
+      assert.equal(result.stats.missing, missing);
+      assert.deepEqual(result.gaps[0].values, [0.8, 0.2]);
+      assert.ok(log.some(line => line.includes(rule.id) && /0\.5\s+precision 1 recall 1/.test(line)));
+    }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 await testAsync("cli: replay keeps same-id rules in their recorded language", async () => {

@@ -15,18 +15,19 @@
  * at once, instead of once per rule per file.
  */
 import { isAbsolute, join } from "node:path";
-import { Jev, JevError, mapLimit, DEFAULT_CONCURRENCY, type AskClient } from "./jev.ts";
-import { createModelClient, modelCachePath, modelRules } from "./model.ts";
+import { JevError, mapLimit, requestSession, DEFAULT_CONCURRENCY, type AskClient } from "./jev.ts";
+import { createLibraryClient, createModelClient, isGoogleSelection, modelCachePath, modelRules } from "./model.ts";
 import { resolveModel } from "./config.ts";
+import { assertCloudCacheModel, isCloudModel } from "./google-cloud.ts";
 import { runAstGrep, buildSymbols, astGrepRuleId, ruleLanguages } from "./scan.ts";
 import { resolveSubject, widenCommentCapture } from "./state.ts";
 import { buildExplainQuestion, questionId, readAnswer, readChoice } from "./questions.ts";
 import { planBatches, DEFAULT_BATCH_SIZE } from "./batch.ts";
 import { schedule, planMixed, DEFAULT_RULE_BATCH_CAP, type Schedule } from "./schedule.ts";
-import { Cache, verdictKey, contextKey, strictVerdictKey, type StrictCacheScope } from "./cache.ts";
+import { Cache, verdictKey, contextKey, strictVerdictKey, attributionDigest, selectInstructionVerdict, type InstructionCheck, type StrictCacheScope } from "./cache.ts";
 import { isUsableAnswer } from "./questions.ts";
 import type { RequestControls } from "./request-control.ts";
-import { gate, collect } from "./gate.ts";
+import { gate, collect, decide, type GateOptions } from "./gate.ts";
 import { touchesChange } from "./diff.ts";
 import { splitDirectives, type Directive } from "./directives.ts";
 import { ruleTextHash, cutoffFor, scaleOf, extensionsOf, undeclared as undeclaredLanguages } from "./rules.ts";
@@ -36,6 +37,7 @@ import { commitSubjects, squashSubjects, stagedSubjects } from "./commits.ts";
 import { findTextFiles, textSubjects } from "./text.ts";
 import { FileIndex, isExcludedBy, tryReadFile } from "./files.ts";
 import { resolvePolicySource, type PolicySource } from "./policy-source.ts";
+import { COMPETING_RUN_SCHEMA, INSTRUCTION_RUN_SCHEMA, type InstructionScores, type InstructionVerdict } from "./types.ts";
 import type {
   CustomLanguages,
   Answer,
@@ -294,6 +296,7 @@ export async function collectSubjects({
  */
 export interface RunOptions {
   honorSuppressions?: boolean;
+  recordInstructions?: boolean;
   policyRef?: string | null;
   strictCache?: StrictCacheScope | null;
   requestControls?: RequestControls;
@@ -360,6 +363,8 @@ export interface RunOptions {
   } | null;
 }
 
+type ReportFailure = (batch: Batch, subjects: number, error: unknown, phase?: "attribute" | "explain") => void;
+
 export async function run({
   rules,
   paths,
@@ -383,6 +388,7 @@ export async function run({
   onProgress = null,
   client = null,
   explain = false,
+  recordInstructions = false,
   loose = null,
   commits = null,
   policyRef = null,
@@ -391,11 +397,10 @@ export async function run({
   honorSuppressions = true,
 }: RunOptions): Promise<RunResult> {
   const started = Date.now();
-  // The CLI supplies a configured client. An explicit library key without
-  // a model stays with Jev regardless of the process's provider settings.
   if (!client) {
-    const requested = apiKey === null ? resolveModel(model) : model;
-    if (requested?.startsWith("google:")) {
+    const resolved = resolveModel(model);
+    const requested = apiKey === null || isCloudModel(resolved) ? resolved : model;
+    if (isGoogleSelection(requested)) {
       cachePath = modelCachePath(cachePath, requested);
       rules = modelRules(rules, requested);
       client = createModelClient({ model: requested, apiKey, ...requestControls });
@@ -404,12 +409,17 @@ export async function run({
   const passes = Number.isInteger(retry) && retry > 0 ? retry : 1;
   const policy = policyRef === null ? null : resolvePolicySource(cwd, policyRef);
   if (strictCache && [strictCache.namespace, strictCache.repository, strictCache.endpoint, strictCache.model].some((v) => !v?.trim())) throw new Error("strict cache needs a tenant, repository, endpoint and model");
-  const scope = strictCache ? { ...strictCache, policyDigest: policy?.digest ?? strictCache.policyDigest ?? "" } : null;
+  const identity = client?.model ?? null;
+  const cloudModel = isCloudModel(identity) ? identity : null;
+  const cloud = cloudModel !== null;
+  const scope = strictCache ? { ...strictCache, policyDigest: policy?.digest ?? strictCache.policyDigest ?? "",
+    ...(cloud && { cloudModel }) } : null;
   // A cached answer reproduces itself, so reproduction testing cannot use the
   // cache. Bypassed rather than merely ignored on read: writing one pass's
   // answer while deciding on the mean of several would leave the cache holding
   // a verdict the report never used.
   const persistTo = passes === 1 ? cachePath : null;
+  if (persistTo && cloud) assertCloudCacheModel(cloudModel);
 
   const collected = commits
     ? collectCommits(rules, commits.range, cwd, commits.label, commits.squash, commits.staged, policy)
@@ -417,7 +427,8 @@ export async function run({
   const { subjects, symbols, sources, tests, stderr, skippedByDiff, excluded, undeclared, duplicateGrammars, ignored, unpaired } = collected;
   const commitStats = commits && "commits" in collected ? (collected as { commits: RunResult["commits"] }).commits : undefined;
 
-  const cache = persistTo ? Cache.load(persistTo) : new Cache(null);
+  const cache = persistTo ? Cache.load(persistTo, cloudModel) : new Cache(null);
+  if (cloud && cache.unstable && !dryRun && subjects.length) throw new Error(cache.loadError!);
   // Under `auto` the axis is decided per rule, and the axis is part of what
   // the model saw -- so the cache key needs the axis this subject actually
   // took, not the mode that was requested.
@@ -437,17 +448,21 @@ export async function run({
   // evidence, and a better excerpt of them is a new question.
   const evidence = (s: Subject): string | null =>
     s.arm === "paired" ? (tests?.get(s.file) ?? []).map((t) => `${t.path}\u0000${t.code}`).join("\u0001") : null;
+  const verdictText = (s: Subject): string => {
+    if (!s.commit) return s.text;
+    if (cloud && s.instructions) {
+      const { files, stat, diff, truncated } = s.commit;
+      return JSON.stringify({ files, stat, diff, truncated, instructions: s.instructions, policy: policy?.digest });
+    }
+    return policy ? JSON.stringify({ text: s.text, diff: s.commit.diff, policy: policy.digest }) : `${s.text}\u0000${s.commit.diff}`;
+  };
+  const ordinaryKey = (s: Subject, arm = s.arm) => verdictKey(
+    s.rule, arm, verdictText(s), effectiveAxis(s), s.promoted ? (s.matchText ?? null) : null,
+    contextKey(s, arm, evidence(s)), s.captured, cloudModel,
+  );
   const keyed = subjects.map((s) => ({
     ...s,
-    key: strictCache ? JSON.stringify([s.rule.languageDir, s.rule.id, s.file, s.line, s.endLine, s.text, s.captured]) : verdictKey(
-      s.rule,
-      s.arm,
-      s.commit ? policy ? JSON.stringify({ text: s.text, diff: s.commit.diff, policy: policy.digest }) : `${s.text}\u0000${s.commit.diff}` : s.text,
-      effectiveAxis(s),
-      s.promoted ? (s.matchText ?? null) : null,
-      contextKey(s, s.arm, evidence(s)),
-      s.captured,
-    ),
+    key: strictCache ? JSON.stringify([s.rule.languageDir, s.rule.id, s.file, s.line, s.endLine, s.text, s.captured]) : ordinaryKey(s),
   }));
 
   // Identical subject text under the same rule draft is one question however
@@ -456,18 +471,30 @@ export async function run({
   const results: Scored[] = [];
   const toAsk: Subject[] = [];
   const wanted = new Map<string, Subject[]>();
+  const competing = new Map<string, { key: string; check: InstructionCheck }>();
+  const cachedAnswer = (key: string, s: Subject) => {
+    const instructions = s.instructions;
+    if (!cloud || s.rule.subject !== "change" || !instructions) return cache.get(key, s.rule.kind);
+    return cache.get(key, s.rule.kind, () => {
+      const checks = directiveQuestions(splitDirectives(instructions.docs), s.id);
+      const check = { digest: attributionDigest(cloudModel, key, checks), count: checks.length,
+        cutoff: cutoffFor(s.rule, cutoffs), maxScore: scaleOf(s.rule) };
+      competing.set(identify(s), { key, check });
+      return check;
+    });
+  };
   for (const s of keyed) {
-    const hit = strictCache || force || !persistTo ? null : cache.get(s.key, s.rule.kind);
+    const hit = strictCache || force || !persistTo ? null : cachedAnswer(s.key, s);
     if (hit) {
       results.push({ subject: s, answer: hit, cached: true });
-      continue;
+      if (!cloud || s.rule.subject !== "change") continue;
     }
     if (wanted.has(s.key!)) {
       wanted.get(s.key!)!.push(s);
       continue;
     }
     wanted.set(s.key!, [s]);
-    toAsk.push(s);
+    if (!hit) toAsk.push(s);
   }
 
   // Under `auto`, plan the remainder against the axis assignment that was
@@ -475,10 +502,10 @@ export async function run({
   // a smaller set and reach a different answer -- and since the axis is part of
   // the cache key, a verdict would then be stored under the key of an axis it
   // was not asked on.
-  const batches =
-    group === "auto"
-      ? planMixed(toAsk, plan!.fileAxisRules, { sources, symbols, tests, batchSize, ruleBatchCap })
-      : planBatches(toAsk, { batchSize, sources, symbols, tests, group });
+  const planFor = (items: Subject[]) => group === "auto"
+    ? planMixed(items, plan!.fileAxisRules, { sources, symbols, tests, batchSize, ruleBatchCap })
+    : planBatches(items, { batchSize, sources, symbols, tests, group });
+  const batches = planFor(toAsk);
 
   if (dryRun) {
     return {
@@ -506,13 +533,20 @@ export async function run({
     };
   }
 
-  const jev: AskClient = client ?? new Jev({ apiKey, model, ...requestControls });
+  const instructionSet = cloud && force && cache.path && toAsk.some(s => s.rule.subject === "change")
+    ? await cache.startInstructionRefresh() : { instructionGeneration: 0 };
+  const jev: AskClient = client ?? createLibraryClient({ apiKey, model, ...requestControls });
+  const requests = requestSession(jev);
   const errors: RunError[] = [];
-  // Set by the first error that no retry, split or later batch can fix. Once
-  // it is, the remaining batches and passes are not sent: they would fail
-  // the same way, and 69 rows saying "no credits" report nothing that one
-  // row does not.
-  let refused: JevError | null = null;
+  let refusalReported = false;
+  const reportFailure: ReportFailure = (batch, subjects, error, phase) => {
+    if (error instanceof JevError && error.kind === "auth") {
+      if (refusalReported) return;
+      refusalReported = true;
+    }
+    const message = String((error as Error)?.message ?? error);
+    errors.push({ file: batch.file, subjects, error: phase ? `${phase}: ${message}` : message });
+  };
 
   /**
    * One batch, asked once, its verdicts appended to `out`.
@@ -527,78 +561,68 @@ export async function run({
    * and samples do not care about the order they were drawn in.
    */
   const askBatch = async (batch: Batch, out: Scored[]): Promise<void> => {
-    try {
-      if (refused) throw refused;
-      if (scope && persistTo && !force) {
-        const hits = batch.subjects.map((s) => cache.get(strictVerdictKey(batch, s, scope), s.rule.kind));
-        if (hits.every((answer, i) => isUsableAnswer(answer, batch.subjects[i].rule.kind, scaleOf(batch.subjects[i].rule)))) {
-          batch.subjects.forEach((s, i) => {
-            for (const twin of wanted.get(s.key!) ?? [s]) out.push({ subject: { ...twin, arm: batch.arm }, answer: hits[i], cached: true });
-          });
-          return;
-        }
+    const hits = scope && persistTo && !force ? batch.subjects.map(s => {
+      const answer = cachedAnswer(strictVerdictKey(batch, s, scope), s);
+      return isUsableAnswer(answer, s.rule.kind, scaleOf(s.rule)) ? answer : null;
+    }) : null;
+    const emit = (s: Subject, answer: Answer | null, cached: boolean) => {
+      for (const twin of wanted.get(s.key!) ?? [s]) {
+        out.push({ subject: { ...twin, arm: batch.arm }, answer, cached });
       }
-      const res = await jev.askSplitting(batch.state, batch.questions);
-      batch.subjects.forEach((s) => {
-        // `s.id`, not the loop index: `makeBatch` assigned these ids and built
-        // the state from the same numbering, so reading them back is what
-        // couples an answer to its subject. Re-deriving from the index works
-        // only while nothing ever reorders or filters `batch.subjects`, and
-        // fails silently if anything does -- every id still well-formed, every
-        // answer attributed to the wrong subject.
-        const answer = readAnswer(res.answers, s.id ?? questionId(0), s.rule.kind, scaleOf(s.rule));
-        // One verdict answers for every subject that shared its key.
-        //
-        // `arm: batch.arm` is not redundant. The twins come from the
-        // pre-planning subject list and still carry the arm their RULE asked
-        // for; the batch carries the arm the question was actually asked at,
-        // after any step-down. Recording the declared one made every rule-axis
-        // finding, cache entry and replay record claim `located` for a question
-        // asked at `local`.
-        for (const twin of wanted.get(s.key!) ?? [s]) {
-          out.push({ subject: { ...twin, arm: batch.arm }, answer, cached: false });
-        }
-        if (answer && persistTo) {
-          // Stored under the arm the question was ACTUALLY asked at, which is
-          // not always the arm it was looked up under: `s.key` carries the arm
-          // the rule asked for, and a batch over the state budget steps down.
-          // Keying the answer on the declared arm filed a `local` verdict as
-          // the answer to a `located` question, and served it as one the next
-          // time the file was small enough not to degrade. A miss is the right
-          // outcome there -- that question has never been asked.
-          const storeKey =
-            scope ? strictVerdictKey(batch, s, scope) : batch.arm === s.arm
-              ? s.key!
-              : verdictKey(s.rule, batch.arm, s.text, effectiveAxis(s), s.promoted ? (s.matchText ?? null) : null, contextKey(s, batch.arm, evidence(s)), s.captured);
-          cache.set(storeKey, answer, {
-            rule: s.rule.id,
-            draft: ruleTextHash(s.rule),
-            arm: batch.arm,
-            file: s.file,
-            line: s.line,
-          });
-        }
-      });
-    } catch (err: unknown) {
-      const isRefusal = err instanceof JevError && err.kind === "auth";
-      // The refusal is reported once, on the batch that met it; the batches
-      // skipped because of it are not errors of their own.
-      if (!refused || !isRefusal) {
-        errors.push({
-          file: batch.file,
-          subjects: batch.subjects.length,
-          error: String((err as Error)?.message ?? err),
+    };
+    if (hits?.every(Boolean)) {
+      batch.subjects.forEach((s, i) => emit(s, hits[i], true));
+      return;
+    }
+    const { response: res, failure } = await requests.askBatch(batch.state, batch.questions)
+      .catch((cause: unknown) => ({ response: { answers: {} }, failure: { cause } }));
+    let missing = 0;
+    batch.subjects.forEach((s, i) => {
+      // `s.id`, not the loop index: `makeBatch` assigned these ids and built
+      // the state from the same numbering, so reading them back is what
+      // couples an answer to its subject. Re-deriving from the index works
+      // only while nothing ever reorders or filters `batch.subjects`, and
+      // fails silently if anything does -- every id still well-formed, every
+      // answer attributed to the wrong subject.
+      const answer = readAnswer(res?.answers, s.id ?? questionId(0), s.rule.kind, scaleOf(s.rule));
+      const hit = hits?.[i];
+      if (hit && (!answer || (cloud && s.rule.subject === "change"))) {
+        emit(s, hit, true);
+        return;
+      }
+      if (!answer) missing++;
+      // One verdict answers for every subject that shared its key.
+      //
+      // `arm: batch.arm` is not redundant. The twins come from the
+      // pre-planning subject list and still carry the arm their RULE asked
+      // for; the batch carries the arm the question was actually asked at,
+      // after any step-down. Recording the declared one made every rule-axis
+      // finding, cache entry and replay record claim `located` for a question
+      // asked at `local`.
+      emit(s, answer, false);
+      if (answer && persistTo) {
+        // Stored under the arm the question was ACTUALLY asked at, which is
+        // not always the arm it was looked up under: `s.key` carries the arm
+        // the rule asked for, and a batch over the state budget steps down.
+        // Keying the answer on the declared arm filed a `local` verdict as
+        // the answer to a `located` question, and served it as one the next
+        // time the file was small enough not to degrade. A miss is the right
+        // outcome there -- that question has never been asked.
+        const storeKey =
+          scope ? strictVerdictKey(batch, s, scope) : batch.arm === s.arm
+            ? s.key!
+            : ordinaryKey(s, batch.arm);
+        cache.set(storeKey, answer, {
+          ...(cloud && s.rule.subject === "change" && instructionSet),
+          rule: s.rule.id,
+          draft: ruleTextHash(s.rule),
+          arm: batch.arm,
+          file: s.file,
+          line: s.line,
         });
       }
-      if (isRefusal && !refused) refused = err;
-      // Fail open: a failed batch yields no verdicts, which the gate records as
-      // `missing` rather than as a clean bill of health.
-      for (const s of batch.subjects) {
-        for (const twin of wanted.get(s.key!) ?? [s]) {
-          out.push({ subject: { ...twin, arm: batch.arm }, answer: null, cached: false });
-        }
-      }
-    }
+    });
+    if (failure) reportFailure(batch, missing, failure.cause);
   };
 
   const perPass: Scored[][] = Array.from({ length: passes }, () => []);
@@ -612,17 +636,45 @@ export async function run({
   });
   const asked = passes === 1 ? (perPass[0] ?? []) : mergePasses(perPass, cutoffs);
   results.push(...asked);
+  const saveVerdicts = () => !persistTo || !cache.hasPendingWrites || cache.save({ model: jev.servedModel ?? jev.model });
+  saveVerdicts();
 
-  if (persistTo) cache.save({ model: jev.servedModel ?? jev.model });
-
-  let gated = gate(results, { cutoffs, unsureBelow, loose });
-  if (explain && !refused) await explainFindings(gated.findings, batches, jev, errors);
-  if (!refused && gated.findings.length > 0) {
-    await attributeFindings(gated.findings, batches, jev, errors, cutoffs);
-    // Re-derived rather than patched by hand: the attribution pass can
-    // retract a finding, and `collect` is what turns the findings array back
-    // into the lists and the counts a report reads (see gate.ts).
-    gated = collect(gated.all, { cutoffs, unsureBelow, loose });
+  const gateOptions = { cutoffs, unsureBelow, loose };
+  let gated = gate(results, gateOptions);
+  const instructionScores = new Map<Finding, InstructionScores>();
+  const forReplay = cloud && recordInstructions
+    ? gated.all.filter(f => f.change && !f.reported && f.value != null) : [];
+  if (gated.findings.length || forReplay.length) {
+    const changes = (cloud || requests.refused) && !scope && results.some(r => r.cached && r.subject.rule.subject === "change")
+      ? planFor((cloud ? [...wanted.values()].map(group => group[0]!) : keyed).filter(s => s.rule.subject === "change")) : batches;
+    const evidence = cloud ? { model: cloudModel, cache, scope, force, wanted, gateOptions } : null;
+    for (const candidates of [gated.findings, forReplay]) {
+      if (candidates.length) await attributeFindings(candidates, changes, requests, instructionScores, reportFailure, evidence);
+    }
+  }
+  const cacheWriteFailed = cloud && !saveVerdicts();
+  if (explain && !requests.refused) await explainFindings(gated.all.filter(f => f.reported), batches, requests, reportFailure);
+  if (cloud || requests.refused) {
+    for (const finding of gated.all) {
+      if (!finding.change) continue;
+      finding.instructionScores = instructionScores.get(finding) ?? null;
+      if (!finding.reported || finding.violates?.length) continue;
+      finding.category = "advisory";
+      const retry = cloud
+        ? "The Google Cloud instruction check is incomplete. Rerun to complete it or use --force (force: true in JavaScript) to refresh all verdicts."
+        : "The instruction check is incomplete. Restore access and rerun with --force (force: true in JavaScript).";
+      finding.nextCheck = finding.nextCheck ? `${finding.nextCheck} ${retry}` : retry;
+    }
+  }
+  if (instructionScores.size || requests.refused) gated = collect(gated.all, gateOptions);
+  if (competing.size) for (const finding of gated.all) {
+    const context = competing.get(findingIdentity(finding));
+    if (!context || finding.value === null) continue;
+    const verdicts = cache.instructionVerdicts(context.key, context.check);
+    const current = verdicts.find(v => v.value === finding.value);
+    if (!current || verdicts.length < 2) continue;
+    finding.instructionScores ??= current.instructionScores;
+    finding.instructionAlternatives = verdicts.filter(v => v !== current);
   }
   // Attached by identity rather than by position: `gate` happens to map 1:1
   // over its input, and relying on that is the same coupling that once
@@ -645,6 +697,8 @@ export async function run({
     batches,
     cache,
     errors,
+    ...(requests.refused && cloud && { credentialRefused: true }),
+    ...(cacheWriteFailed && { cacheWriteFailed: true }),
     stderr,
     skippedByDiff,
     excluded,
@@ -727,8 +781,8 @@ function collectCommits(
 async function explainFindings(
   findings: Finding[],
   batches: Batch[],
-  jev: AskClient,
-  errors: RunError[],
+  jev: ReturnType<typeof requestSession>,
+  report: ReportFailure,
 ): Promise<void> {
   const byIdentity = new Map<string, Finding>();
   for (const f of findings) byIdentity.set(findingIdentity(f), f);
@@ -743,21 +797,21 @@ async function explainFindings(
     if (asked.length > 0) jobs.push({ batch, asked });
   }
   await mapLimit(jobs, DEFAULT_CONCURRENCY, async ({ batch, asked }) => {
+    if (jev.refused) return;
     const questions: Record<string, Question> = {};
     for (const { subject } of asked) questions[subject.id!] = buildExplainQuestion(subject.rule, subject, subject.id!);
     try {
-      const res = await jev.askSplitting(batch.state, questions);
+      const { response: res, failure } = await jev.askBatch(batch.state, questions);
+      let missing = 0;
       for (const { subject, finding } of asked) {
         const c = readChoice(res.answers, subject.id!, Object.keys(subject.rule.explain!));
         if (c) finding.explanation = { choice: c.choice, confidence: c.confidence };
-        else errors.push({ file: batch.file, subjects: 1, error: `explain: missing or unusable answer for ${subject.id}` });
+        else if (failure) missing++;
+        else report(batch, 1, `missing or unusable answer for ${subject.id}`, "explain");
       }
+      if (failure) report(batch, missing, failure.cause, "explain");
     } catch (err: unknown) {
-      errors.push({
-        file: batch.file,
-        subjects: asked.length,
-        error: `explain: ${String((err as Error)?.message ?? err)}`,
-      });
+      report(batch, asked.length, err, "explain");
     }
   });
 }
@@ -769,6 +823,10 @@ const STATEMENT_ATTRIBUTE = "This change does what this instruction forbids, or 
 
 const ALSO_ATTRIBUTE =
   "An instruction about how the work was done rather than what the change contains -- develop test-first, ask when unclear, read the skill before starting -- is not something a diff can show: answer false. An instruction whose terms the change cannot be held against (\"keep it readable\", \"separate concerns\") is the same case, and so is one a formatter, linter or type checker already enforces. A change that does not touch what this instruction is about is false, not unknown.";
+
+function directiveQuestions(directives: Directive[], subjectId = ""): Question[] {
+  return directives.map((d, i) => buildDirectiveQuestion(d, `${subjectId}-a${i}`));
+}
 
 /**
  * One directive's question: the same true/false shape `diff-follows-instructions`
@@ -797,25 +855,22 @@ function buildDirectiveQuestion(directive: Directive, id: string): Question {
 }
 
 /**
- * The attribution pass: for every reported `subject: change` finding, which
- * of the instruction documents' own directives it is about.
+ * The attribution pass identifies the directives behind a change verdict.
+ * Cloud recordings also need the answers below the current cutoff for replay.
  *
  * The verdict pass answers "this change breaks an instruction" over the
  * whole document, which is cheap and names nothing a reader can act on. This
  * pass splits the same documents the verdict was already asked against
  * (`splitDirectives`) into directives, asks one true/false question per
- * directive -- all in a single `askSplitting` against the batch's own state,
- * so the diff and the documents are not sent twice -- and attaches every
- * directive at or over the rule's own cutoff to the finding as `violates`,
+ * directive against the batch's own state, and attaches every directive
+ * at or over the rule's own cutoff to the finding as `violates`,
  * strongest first.
  *
- * A finding left with no directive over the cutoff is retracted: `messageId`
+ * A finding with all directives below the cutoff is retracted: `messageId`
  * becomes `"review"` and `reported` becomes `false`. A cheap whole-document
  * gate that cannot name which instruction it means is not one worth turning
  * an exit code over, so recall spent in the first pass buys precision here.
  *
- * A failed request or an incomplete set of usable directive answers leaves
- * the affected finding as the verdict pass left it, and reports an error.
  * An unanswered question is not evidence the verdict was wrong.
  *
  * Question ids are `${subject.id}-a${i}`: a subject's own id is unique
@@ -827,85 +882,141 @@ function buildDirectiveQuestion(directive: Directive, id: string): Question {
 async function attributeFindings(
   findings: Finding[],
   batches: Batch[],
-  jev: AskClient,
-  errors: RunError[],
-  cutoffs: Record<string, number>,
+  jev: ReturnType<typeof requestSession>,
+  instructionScores: Map<Finding, InstructionScores>,
+  report: ReportFailure,
+  cloud: {
+    model: string; cache: Cache; scope: StrictCacheScope | null; force: boolean;
+    wanted: ReadonlyMap<string, Subject[]>;
+    gateOptions: GateOptions;
+  } | null,
 ): Promise<void> {
   const byIdentity = new Map<string, Finding>();
   for (const f of findings) byIdentity.set(findingIdentity(f), f);
 
   interface Asked {
     subject: Subject;
-    finding: Finding;
+    matches: Array<{ twin: Subject; finding: Finding }>;
     directives: Directive[];
+    verdicts: InstructionVerdict[];
+    pending: InstructionVerdict[];
+    cacheKey?: string;
+    digest?: string;
   }
+
+  const applyTo = ({ directives, verdicts }: Asked, twin: Subject, finding: Finding) => {
+    const chosen = selectInstructionVerdict(verdicts, finding.at)!;
+    if (cloud && chosen.value !== finding.value) {
+      const answer = { value: chosen.value, confidence: chosen.confidence, kind: twin.rule.kind };
+      delete finding.category;
+      delete finding.nextCheck;
+      Object.assign(finding, decide(twin, answer, cloud.gateOptions));
+    }
+    const values = chosen.instructionScores;
+    instructionScores.set(finding, values);
+    if (!finding.reported) return;
+    const at = finding.at;
+    const violates = directives.flatMap(({ file, line, breadcrumb, body }, i) => {
+      const value = values[i];
+      return value != null && value >= at ? [{ file, line, breadcrumb, body, value }] : [];
+    });
+    if (violates.length > 0) {
+      finding.violates = violates.sort((a, b) => b.value - a.value);
+    } else if (!values.includes(null)) {
+      finding.messageId = "review";
+      finding.reported = false;
+      delete finding.nextCheck;
+    }
+  };
+
   const jobs: Array<{ batch: Batch; asked: Asked[] }> = [];
   for (const batch of batches) {
     const asked: Asked[] = [];
-    for (const s of batch.subjects) {
-      if (s.rule.subject !== "change" || !s.instructions) continue;
-      const f = byIdentity.get(identify(s));
-      if (!f) continue;
-      asked.push({ subject: s, finding: f, directives: splitDirectives(s.instructions.docs) });
+    for (const subject of batch.subjects) {
+      if (subject.rule.subject !== "change" || !subject.instructions) continue;
+      const twins = cloud?.wanted.get(subject.key!) ?? [subject];
+      const matches: Asked["matches"] = [];
+      for (const twin of twins) {
+        const finding = byIdentity.get(identify(twin));
+        if (finding?.value != null) matches.push({ twin, finding });
+      }
+      if (!matches.length) continue;
+      const directives = splitDirectives(subject.instructions.docs);
+      asked.push({ subject, matches, directives, verdicts: [], pending: [] });
     }
     if (asked.length > 0) jobs.push({ batch, asked });
   }
-  if (jobs.length === 0) return;
 
   await mapLimit(jobs, DEFAULT_CONCURRENCY, async ({ batch, asked }) => {
     const questions: Record<string, Question> = {};
-    for (const { subject, directives } of asked) {
-      directives.forEach((directive, i) => {
-        questions[`${subject.id}-a${i}`] = buildDirectiveQuestion(directive, `${subject.id}-a${i}`);
+    const pending: Asked[] = [];
+    for (const item of asked) {
+      const { subject, directives } = item;
+      const checks = directiveQuestions(directives, subject.id);
+      if (cloud?.cache.path && subject.key && checks.length) {
+        item.cacheKey = cloud.scope ? strictVerdictKey(batch, subject, cloud.scope) : subject.key;
+        item.digest = attributionDigest(cloud.model, item.cacheKey, checks);
+        if (!cloud.force) {
+          item.verdicts = cloud.cache.instructionVerdicts(item.cacheKey, {
+            digest: item.digest, count: checks.length, maxScore: scaleOf(subject.rule),
+          });
+        }
+      }
+      const needed = new Set<number>();
+      for (const { finding } of item.matches) {
+        const value = finding.value!;
+        let current = item.verdicts.find(v => v.value === value);
+        if (!current) {
+          current = { value, confidence: finding.confidence, instructionScores: directives.map(() => null) };
+          item.verdicts.push(current);
+        }
+        needed.add(value);
+        if (finding.reported && current.instructionScores.includes(null) &&
+          !current.instructionScores.some(s => s !== null && s >= finding.at)) {
+          for (const other of item.verdicts) if (other.value >= finding.at) needed.add(other.value);
+        }
+      }
+      item.pending = item.verdicts.filter(v => needed.has(v.value) && v.instructionScores.includes(null));
+      if (!item.pending.length) continue;
+      pending.push(item);
+      checks.forEach((q, i) => {
+        if (item.pending.some(v => v.instructionScores[i] === null)) questions[`${subject.id}-a${i}`] = q;
       });
     }
-    // No directives in the documents at all: nothing to attribute to and
-    // nothing to ask. Retracted the same way as a directive that never
-    // cleared the cutoff would leave it -- see the loop below -- without
-    // spending a request that would come back with no answers either way.
-    if (Object.keys(questions).length === 0) {
-      for (const { finding } of asked) {
-        finding.messageId = "review";
-        finding.reported = false;
-        delete finding.nextCheck;
-      }
+    if (!pending.length || jev.refused) return;
+    let result: Awaited<ReturnType<typeof jev.askBatch>>;
+    try {
+      result = await jev.askBatch(batch.state, questions);
+    } catch (err: unknown) {
+      report(batch, pending.length, err, "attribute");
       return;
     }
-    try {
-      const res = await jev.askSplitting(batch.state, questions);
-      for (const { subject, finding, directives } of asked) {
-        const at = cutoffFor(subject.rule, cutoffs);
-        const answers = directives.map((_, i) => readAnswer(res.answers, `${subject.id}-a${i}`, "noul"));
-        const missing = answers.filter((a) => a === null).length;
-        if (missing > 0) {
-          errors.push({ file: batch.file, subjects: 1, error: `attribute: ${subject.id}: ${missing} missing or unusable answer(s); finding kept` });
-          continue;
+    let incomplete = 0;
+    for (const item of pending) {
+      const { subject, cacheKey, digest } = item;
+      const unanswered = new Set<number>();
+      for (const { value, instructionScores } of item.pending) {
+        let updated = false;
+        for (let i = 0; i < instructionScores.length; i++) {
+          if (instructionScores[i] !== null) continue;
+          const answer = readAnswer(result.response.answers, `${subject.id}-a${i}`, "noul");
+          if (!answer) { unanswered.add(i); continue; }
+          instructionScores[i] = answer.value;
+          updated = true;
         }
-        const violates: NonNullable<Finding["violates"]> = [];
-        directives.forEach((directive, i) => {
-          const answer = answers[i];
-          if (answer && answer.value >= at) {
-            violates.push({ file: directive.file, line: directive.line, breadcrumb: directive.breadcrumb, body: directive.body, value: answer.value });
-          }
-        });
-        if (violates.length > 0) {
-          violates.sort((a, b) => b.value - a.value);
-          finding.violates = violates;
-        } else {
-          finding.messageId = "review";
-          finding.reported = false;
-          delete finding.nextCheck;
-        }
+        if (updated && cacheKey && digest) cloud?.cache.setAttribution(cacheKey, digest, instructionScores, value);
       }
-    } catch (err: unknown) {
-      errors.push({
-        file: batch.file,
-        subjects: asked.length,
-        error: `attribute: ${String((err as Error)?.message ?? err)}`,
-      });
-      // Fail open: nothing about these findings changes. See the doc comment.
+      const missing = unanswered.size;
+      if (missing > 0) {
+        incomplete++;
+        if (!result.failure) report(batch, 1, `${subject.id}: ${missing} missing or unusable answer(s)`, "attribute");
+      }
     }
+    if (result.failure) report(batch, incomplete, result.failure.cause, "attribute");
   });
+  for (const { asked } of jobs) for (const item of asked) {
+    for (const { twin, finding } of item.matches) applyTo(item, twin, finding);
+  }
 }
 
 /** Same identity as `identify`, for a `Finding` rather than a `Subject`. */
@@ -1001,8 +1112,10 @@ export function buildRecord(
   result: RunResult,
   { arm, cutoffs, unsureBelow }: { arm: StateArm | null; cutoffs: Record<string, number>; unsureBelow: number | null },
 ): Record<string, unknown> {
+  const competing = result.all.some(f => f.instructionAlternatives?.length);
   return {
-    schema: "jev-lint-run-1",
+    schema: competing ? COMPETING_RUN_SCHEMA
+      : result.all.some(f => f.instructionScores !== undefined) ? INSTRUCTION_RUN_SCHEMA : "jev-lint-run-1",
     policy: result.policy ?? null,
     recorded: new Date().toISOString(),
     model: result.servedModel ?? null,
@@ -1035,6 +1148,14 @@ export function buildRecord(
       kind: f.kind ?? null,
       value: f.value,
       confidence: f.confidence,
+      ...(f.instructionScores !== undefined && {
+        instructionScores: f.instructionScores,
+        instructionCount: f.instructionScores?.length ?? null,
+        ...(competing && {
+          instructionAlternatives: f.instructionAlternatives ?? [],
+          instructionVerdictCount: 1 + (f.instructionAlternatives?.length ?? 0),
+        }),
+      }),
       arm: f.arm ?? null,
     })),
   };

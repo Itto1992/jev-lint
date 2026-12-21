@@ -3,6 +3,10 @@ import { mkdtempSync, writeFileSync, rmSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { Jev } from "../src/jev.ts";
+import { Gemini } from "../src/gemini.ts";
+import { stubCloudLogin } from "./builders.ts";
+import { cloudModelIdentity } from "../src/google-cloud.ts";
+import { randomUUID } from "node:crypto";
 import { prepareDocuments, scanDocuments, replayDocuments, loadDocumentLedger, parseDocumentReport, documentExitCode, documentJudgmentKey, DOCUMENT_QUESTION_DIGEST, type DocumentManifest, type DocumentReport } from "../src/documents.ts";
 import { testAsync, test } from "./harness.ts";
 
@@ -15,10 +19,15 @@ function fixture() {
   }, comparisons: [{ id: "runtime", topic: "Minimum supported Node version", mode: "semantic", reference: { source: "reference", heading: "Runtime" }, target: { source: "guide", heading: "Runtime" } }] };
   return { cwd, manifest, close: () => rmSync(cwd, { recursive: true, force: true }) };
 }
-function clientOf(choice = "contradicts", beforeSend?: () => Promise<void>) {
-  return new Jev({ apiKey: "fixture", beforeSend, fetch: async () => Response.json({ model: "fixture", answers: { q0000: {
-    type: "choice", choice, confidence: 1, probabilities: { supports: 0, contradicts: 0, unrelated: 0, insufficient_context: 0, [choice]: 1 },
-  } }, usage: { input_tokens: 10 } }) });
+function choiceAnswer(choice: string) {
+  return { type: "choice", choice, confidence: 1,
+    probabilities: { supports: 0, contradicts: 0, unrelated: 0, insufficient_context: 0, [choice]: 1 } };
+}
+function decision(choice: string) {
+  return Response.json({ model: "fixture", answers: { q0000: choiceAnswer(choice) }, usage: { input_tokens: 10 } });
+}
+function clientOf(choice = "contradicts", beforeSend?: () => Promise<void>, model?: string) {
+  return new Jev({ apiKey: randomUUID(), beforeSend, model, fetch: async () => decision(choice) });
 }
 
 test("documents: selectors ignore headings in fenced examples and retain exact source locations", () => {
@@ -103,6 +112,104 @@ await testAsync("documents: malformed answers produce missing judgments rather t
     assert.equal(report.errors[0].code, "unusable-answer"); assert.equal(documentExitCode(report), 3);
     assert.deepEqual(parseDocumentReport(report, input), report);
   } finally { f.close(); }
+});
+
+await testAsync("documents: a Cloud selector routes excerpts only to the selected project and replays its answers", async () => {
+  const f = fixture(), restore = stubCloudLogin(f.cwd);
+  try {
+    const model = "google-cloud:gemini-decision-2", project = "docs-project";
+    const input = prepareDocuments(f.manifest, { cwd: f.cwd }), dir = join(f.cwd, "judgments");
+    process.env.JEV_LINT_GOOGLE_CLOUD_PROJECT = project;
+    process.env.TYPESAFE_API_KEY = randomUUID();
+    process.env.TYPESAFE_BASE_URL = "https://proxy.example.org";
+    const sent: string[] = [];
+    const transport: typeof fetch = async (url, init) => {
+      sent.push(String(url));
+      const headers = new Headers(init?.headers);
+      if (headers.get("authorization") !== `Bearer ${process.env.JEV_TEST_ADC}` ||
+          headers.get("x-goog-user-project") !== project || headers.has("x-goog-api-key")) return new Response(null, { status: 401 });
+      return Response.json({ answers: { q0: choiceAnswer("supports") }, usage: { total_input_tokens: 10, total_output_tokens: 0 } });
+    };
+    const clientOptions = { model, fetch: transport };
+    const ledger = loadDocumentLedger(dir, model);
+    const result = await scanDocuments(input, { clientOptions, ledger });
+    assert.deepEqual(sent, [`https://aiplatform.googleapis.com/v1beta1/projects/${project}/locations/global/decisions`]);
+    assert.equal(result.status, "complete");
+    assert.equal(result.model, cloudModelIdentity(project));
+    ledger.flush();
+    assert.equal(replayDocuments(input, loadDocumentLedger(dir, model)).coverage.reused, 1);
+    process.env.JEV_LINT_MODEL = model;
+    delete process.env.TYPESAFE_API_KEY;
+    assert.equal((await scanDocuments(input, { clientOptions: { fetch: transport } })).status, "complete");
+    await assert.rejects(scanDocuments(input, { clientOptions: { ...clientOptions, apiKey: randomUUID() } }), /OAuth|API key/);
+    await assert.rejects(scanDocuments(input, { clientOptions: { ...clientOptions, baseUrl: "https://proxy.example.org" } }), /endpoint/);
+    delete process.env.JEV_LINT_GOOGLE_CLOUD_PROJECT;
+    await assert.rejects(scanDocuments(input, { clientOptions }), /JEV_LINT_GOOGLE_CLOUD_PROJECT/);
+    assert.equal(sent.length, 2);
+    const explicit = clientOf("supports", undefined, "jev-1.14.0");
+    assert.equal((await scanDocuments(input, { client: explicit, clientOptions })).status, "complete");
+  } finally { restore(); f.close(); }
+});
+
+await testAsync("documents: custom Cloud clients need a project identity to persist judgments", async () => {
+  const f = fixture();
+  try {
+    const input = prepareDocuments(f.manifest, { cwd: f.cwd });
+    const client = clientOf("supports", undefined, "google-cloud:gemini-decision-2");
+    const ledger = loadDocumentLedger(join(f.cwd, "judgments"), client.model);
+    await assert.rejects(scanDocuments(input, { client, ledger }), /project/i);
+    assert.equal(ledger.pendingCount, 0);
+  } finally { f.close(); }
+});
+
+await testAsync("documents: independent comparisons still produce judgments after a non-Cloud refusal", async () => {
+  const f = fixture();
+  try {
+    f.manifest.comparisons.unshift({ ...f.manifest.comparisons[0], id: "first" });
+    const input = prepareDocuments(f.manifest, { cwd: f.cwd });
+    const ledger = loadDocumentLedger(join(f.cwd, "judgments"));
+    const client = new Jev({ apiKey: randomUUID(), fetch: async (_, init) =>
+      JSON.parse(String(init?.body)).state.id === "first" ? new Response(null, { status: 401 }) : decision("supports"),
+    });
+    const report = await scanDocuments(input, { client, ledger });
+    assert.equal(report.coverage.missing, 1);
+    assert.equal(report.candidates[1].judgment?.choice, "supports");
+    assert.equal(replayDocuments(input, ledger).coverage.reused, 1);
+  } finally { f.close(); }
+});
+
+await testAsync("documents: a Cloud authentication refusal stops live requests and retains later ledger hits", async () => {
+  const f = fixture(), restore = stubCloudLogin(f.cwd);
+  try {
+    const model = cloudModelIdentity("lint-project");
+    const ledger = loadDocumentLedger(join(f.cwd, "judgments"), model);
+    const seed = new Gemini({ cloudProject: "lint-project", model: "gemini-decision-2", fetch: async () =>
+      Response.json({ answers: { q0: choiceAnswer("supports") }, usage: { total_input_tokens: 10, total_output_tokens: 0 } }),
+    });
+    await scanDocuments(prepareDocuments(f.manifest, { cwd: f.cwd }), { client: seed, ledger });
+    const comparison = f.manifest.comparisons[0];
+    f.manifest.comparisons.unshift({ ...comparison, id: "first" }, { ...comparison, id: "second" });
+    const input = prepareDocuments(f.manifest, { cwd: f.cwd });
+    ledger.flush({ model });
+    for (const [status, body, expected, missing] of [
+      [401, "", 2, 2], [403, '{"error":{"code":403,"status":"PERMISSION_DENIED"}}', 1, 2],
+      [403, "{}", 2, 1], [403, "<html>blocked</html>", 2, 1],
+    ] as const) {
+      let sent = 0;
+      const client = new Gemini({ cloudProject: "lint-project", model: "gemini-decision-2", fetch: async () => {
+        if (++sent === 1 || status === 401) return new Response(body, { status });
+        return Response.json({ answers: { q0: choiceAnswer("supports") }, usage: { total_input_tokens: 10, total_output_tokens: 0 } });
+      } });
+      const recorded = loadDocumentLedger(ledger.dir, model);
+      const report = await scanDocuments(input, { client, ledger: recorded });
+      assert.equal(sent, expected);
+      assert.equal(report.coverage.reused, 1);
+      assert.equal(report.coverage.missing, missing);
+      assert.equal(replayDocuments(input, recorded).coverage.missing, missing);
+      assert.equal(documentExitCode(report), 3);
+      assert.deepEqual(parseDocumentReport(report, input), report);
+    }
+  } finally { restore(); f.close(); }
 });
 
 await testAsync("documents: a ledger answers unchanged excerpts without asking, whatever else changed", async () => {

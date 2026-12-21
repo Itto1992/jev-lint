@@ -20,7 +20,7 @@
  * `threshold:` is an error. Accepting anything that parses would turn a typo into a
  * silently different threshold.
  */
-import { existsSync, readFileSync } from "node:fs";
+import { lstatSync, readFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import YAML from "yaml";
 import { OPENROUTER_JEV } from "./openrouter.ts";
@@ -126,7 +126,7 @@ export function resolveModel(model: string | null, config: Pick<Config, "model" 
 export function findConfig(from: string = process.cwd()): string | null {
   let dir = resolve(from);
   for (;;) {
-    const configsHere = CONFIG_NAMES.map((name) => join(dir, name)).filter((p) => existsSync(p));
+    const configsHere = CONFIG_NAMES.map((name) => join(dir, name)).filter((p) => lstatSync(p, { throwIfNoEntry: false }));
     if (configsHere.length > 1) {
       throw new Error(
         `${configsHere.length} config files in ${dir}: ${configsHere.map((p) => basename(p)).join(", ")} -- keep one config file per directory; jev-lint will not guess which is in force`,
@@ -560,27 +560,167 @@ export function applyConfig(
   }
 }
 
-/**
- * What goes in git's own hooks directory: nothing but a pointer.
- *
- * The hook itself lives in the repository, at `.jev-lint/hooks/<name>`,
- * where it is tracked and reads like any other file in a diff. This is the
- * only thing `init` ever writes outside the repository, and it stays four
- * lines on purpose: a fresh clone has this shim before it has the body (git
- * does not clone its own hooks directory), and a missing or
- * non-executable body must not fail a commit -- so it exits 0 silently
- * rather than erroring, which is also what protects a clone that deleted
- * `.jev-lint/hooks/` on purpose.
- */
-export function hookShim(): string {
-  return `#!/bin/sh
+const apiKeyHookEnvironment = `unset JEV_LINT_GOOGLE_CLOUD_PROJECT
+export JEV_LINT_API_KEY_HOOK=1`;
+
+export function cloudGrant(hook: string): string {
+  return `jev-lint-cloud-${hook}`;
+}
+
+const findGrant = `grant=$(git rev-parse --git-path "${cloudGrant('${hook##*/}')}" 2>/dev/null) || grant=`;
+const requireStableHook = [
+  'if [ -n "$grant" ] && [ -e "$grant.lock" ]; then echo "jev-lint: hook update in progress or interrupted ($grant.lock)" >&2; exit 2; fi;',
+  'if [ -d "${hook%/*}/.${hook##*/}.lock" ]; then echo "jev-lint: hook repair in progress or interrupted ($hook)" >&2; exit 2; fi',
+].join(" ");
+const hasUpstream = "git rev-parse --abbrev-ref '@{upstream}' >/dev/null 2>&1";
+const trackHook = [
+  'active=; script="$hook"; permission="$grant";',
+  'if [ -n "$grant" ] && [ -w "${grant%/*}" ] && mkdir "$grant.run.$$" 2>/dev/null; then active="$grant.run.$$";',
+  'elif mkdir "$hook.run.$$" 2>/dev/null; then active="$hook.run.$$"; fi;',
+  `if [ -n "$active" ]; then trap 'rmdir "$active"' 0; else`,
+  'scratch=$(mktemp -d "${TMPDIR:-/tmp}/jev-lint.XXXXXXXX") || exit 2;',
+  'script="$scratch/${hook##*/}"; permission="$scratch/approval";',
+  `trap 'rm -f "$script" "$permission"; rmdir "$scratch"' 0;`,
+  'cp "$hook" "$script" && [ -x "$script" ] || exit 2;',
+  'if [ -f "$grant" ]; then cp "$grant" "$permission" || exit 2; fi; fi;',
+  requireStableHook,
+].join(" ");
+
+const runApiKeyHook = [
+  'unset JEV_LINT_CLOUD_HOOK JEV_LINT_APPROVED_CLI;',
+  apiKeyHookEnvironment.replaceAll("\n", "; ") + ";",
+  '"$script" "$@" || exit $?;',
+  'if [ -z "$active" ]; then',
+  requireStableHook + ";",
+  'if [ ! -x "$hook" ] || ! cmp -s "$script" "$hook"; then echo "jev-lint: hook changed during review, retry" >&2; exit 2; fi;',
+  'if [ -f "$grant" ] || [ -f "$permission" ]; then',
+  'cmp -s "$permission" "$grant" || { echo "jev-lint: Cloud permission changed during review, retry" >&2; exit 2; }; fi; fi;',
+  'exit 0',
+].join(" ");
+
+const runApprovedHook = [
+  `if [ "\${hook##*/}" = pre-push ] && [ -f "$grant" ] && ! ${hasUpstream} && tail -n +2 "$grant" | cmp -s - "$hook"; then exit 0; fi;`,
+  trackHook + ";",
+  'if [ -f "$permission" ]; then',
+  '{ IFS= read -r identity || identity=; approved=$(cat && printf .); } < "$permission" || exit 2;',
+  'if [ -n "$identity" ] && printf %s "${approved%.}" | cmp -s - "$script"; then',
+  requireStableHook + ";",
+  'if [ "$active" != "$grant.run.$$" ]; then [ -n "$JEV_LINT_GOOGLE_CLOUD_PROJECT" ] || exit 0;',
+  'echo "jev-lint: cannot register an active Cloud review ($grant)" >&2; exit 2; fi;',
+  '[ -f "$grant" ] || exit 0;',
+  'unset JEV_LINT_API_KEY_HOOK;',
+  'JEV_LINT_CLOUD_HOOK=1 JEV_LINT_APPROVED_CLI="$identity" sh -c "${approved%.}" "$hook" "$@"; exit $?; fi; fi;',
+  requireStableHook,
+].join(" ");
+
+export function customHookCommand(name: string): string {
+  const run = `${runApprovedHook}; ${runApiKeyHook}`;
+  return `(root=$(git rev-parse --show-toplevel) || exit 0; hook="$root/.jev-lint/hooks/${name}"; ${findGrant}; ${requireStableHook}; [ -x "$hook" ] || exit 0; ${run}) || exit $?`;
+}
+
+const shimHeader = `#!/bin/sh
 # jev-lint hook shim, written by \`jev-lint init\`. The hook itself is
 # \`.jev-lint/hooks/<name>\` in the repository, where it can be reviewed.
-root=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0
-hook="$root/.jev-lint/hooks/$(basename "$0")"
-[ -x "$hook" ] || exit 0
-exec "$hook" "$@"
 `;
+
+export function isLegacyShim(installed: string): boolean {
+  return installed.startsWith(shimHeader) && installed !== hookShim();
+}
+
+export function hookShim(): string {
+  return `${shimHeader}root=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0
+hook="$root/.jev-lint/hooks/$(basename "$0")"
+${findGrant}
+${requireStableHook}
+[ -x "$hook" ] || exit 0
+${runApprovedHook}
+${runApiKeyHook}
+`;
+}
+
+export const cloudCliIdentity = `
+const fs = require("node:fs"), path = require("node:path");
+const digest = require("node:crypto").createHash("sha256");
+const cli = "node_modules/.bin/jev-lint";
+fs.accessSync(cli, fs.constants.X_OK);
+function add(file) {
+  const real = fs.realpathSync(file);
+  if (!fs.statSync(real).isFile()) throw new Error("Invalid CLI file");
+  const bytes = fs.readFileSync(real);
+  digest.update(JSON.stringify([file, real, bytes.length])).update(bytes);
+  return bytes;
+}
+function addTree(dir, skip) {
+  for (const file of fs.readdirSync(dir, { recursive: true }).sort()) {
+    const name = path.join(dir, file);
+    if (name !== skip && fs.statSync(name).isFile()) add(name);
+  }
+}
+const locks = ["package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb"].filter(fs.existsSync);
+if (!locks.length) throw new Error("Missing root lockfile");
+locks.forEach(add);
+add(cli);
+const pkg = "node_modules/jev-lint";
+add(pkg + "/package.json");
+const entry = fs.realpathSync(pkg + "/dist/cli.js");
+if (!fs.statSync(entry).isFile()) throw new Error("Invalid CLI entry point");
+addTree(pkg + "/dist");
+addTree(pkg + "/rules");
+const { createRequire } = require("node:module");
+const resolve = createRequire(entry).resolve;
+addTree(path.dirname(resolve("yaml/package.json")));
+const astGrep = path.dirname(resolve("@ast-grep/cli/package.json"));
+const launcher = path.join(astGrep, "ast-grep");
+fs.accessSync(launcher, fs.constants.X_OK);
+addTree(astGrep, launcher);
+if (add(launcher).subarray(0, 2).toString() === "#!") {
+  if (process.platform === "linux") {
+    process.report.excludeNetwork = true;
+    process.report.excludeEnv = true;
+    if (!process.report.getReport().header.glibcVersionRuntime) throw new Error("The ast-grep launcher requires glibc on Linux");
+  }
+  const resolver = createRequire(fs.realpathSync(launcher)).resolve("./postinstall");
+  const runtime = createRequire(resolver).resolve;
+  add(resolver);
+  add(runtime("detect-libc"));
+  addTree(path.dirname(runtime("detect-libc/package.json")));
+  const suffix = process.platform === "win32" ? "-msvc" : process.platform === "linux" ? "-gnu" : "";
+  const platform = "@ast-grep/cli-" + process.platform + "-" + process.arch + suffix;
+  const manifest = runtime(platform + "/package.json");
+  const binary = path.join(path.dirname(manifest), process.platform === "win32" ? "ast-grep.exe" : "ast-grep");
+  fs.accessSync(binary, fs.constants.X_OK);
+  add(manifest);
+  add(binary);
+}
+process.stdout.write(digest.digest("hex"));
+`;
+
+export const CLOUD_HOOK_REFUSED = 4;
+export const CLOUD_HOOK_CACHE_ONLY = "cache-only";
+
+function hookCommands(review: string, cloud: boolean) {
+  const cli = cloud ? "./node_modules/.bin/jev-lint" : "npx -y jev-lint";
+  const setup = cloud ? `if [ "$JEV_LINT_CLOUD_HOOK" != 1 ]; then
+  echo "jev-lint: run init with --cloud-hook to enable Google Cloud for this hook" >&2
+  exit 0
+fi
+if [ -z "$JEV_LINT_GOOGLE_CLOUD_PROJECT" ]; then
+  echo "jev-lint: no Google Cloud project set, skipping the ${review}" >&2
+  exit 0
+fi
+review_with_cloud() {
+  if ! current=$(node --input-type=commonjs -e '${cloudCliIdentity}' 2>/dev/null) || [ -z "$current" ] || [ "$current" != "$JEV_LINT_APPROVED_CLI" ]; then
+    echo "jev-lint: verify the local CLI and repeat init with --cloud-hook --force" >&2
+    exit 2
+  fi
+  ${cli} "$@"
+}` : `if [ -z "$TYPESAFE_API_KEY" ] && [ -z "$TYPESAFEAI_API_KEY" ] && [ -z "$OPENROUTER_API_KEY" ] && [ -z "$GEMINI_API_KEY" ]; then
+  echo "jev-lint: no API key in the environment, skipping the ${review}" >&2
+  exit 0
+fi
+${apiKeyHookEnvironment}`;
+  const run = (args: string) => `${cloud ? "review_with_cloud" : cli} ${args} --fail-on error${cloud ? " --cloud-hook" : ""}`;
+  return { setup, run };
 }
 
 /**
@@ -595,9 +735,7 @@ exec "$hook" "$@"
  * `change` subject existed). Both block only on `error`, because a
  * probabilistic reviewer that refuses commits over a `warning` is one that
  * gets uninstalled -- everything else is printed and the commit goes
- * through. With no key in the environment it exits 0 with a note, because a
- * hook that fails every commit on a machine without the key is worse than
- * none. And a request that fails outright is exit 3 from `jev-lint` -- not a
+ * through. A request that fails outright is exit 3 from `jev-lint` -- not a
  * verdict about the commit, just a broken run -- so it is let through rather
  * than treated as a blocking exit code the way git treats every other
  * non-zero status; the alternative is a hook that fails every commit while
@@ -609,7 +747,8 @@ exec "$hook" "$@"
  * fi` says what is actually meant -- only a real 1 or 2 stops the
  * script -- and reads the same for the last call too, so both use it.
  */
-export function initialHook(): string {
+export function initialHook(cloud = false): string {
+  const { setup, run } = hookCommands("review", cloud);
   return `#!/bin/sh
 # jev-lint pre-commit hook, written by \`jev-lint init --pre-commit\`.
 #
@@ -619,13 +758,14 @@ export function initialHook(): string {
 # the commit only on a rule with \`severity: error\`. Skip it once with
 # \`git commit --no-verify\`. A partially staged file is judged as it is on
 # disk, since the matcher reads files, not the index.
-if [ -z "$TYPESAFE_API_KEY" ] && [ -z "$TYPESAFEAI_API_KEY" ] && [ -z "$OPENROUTER_API_KEY" ] && [ -z "$GEMINI_API_KEY" ]; then
-  echo "jev-lint: no API key in the environment, skipping the review" >&2
-  exit 0
-fi
-npx -y jev-lint review --staged --fail-on error
+${setup}
+${run("review --staged")}
 status=$?
-# 3 is "the requests failed", which is not a verdict about this commit --
+${cloud ? `if [ "$status" -eq ${CLOUD_HOOK_REFUSED} ]; then
+  export JEV_LINT_CLOUD_HOOK=${CLOUD_HOOK_CACHE_ONLY}
+  status=3
+fi
+` : ""}# 3 is "the requests failed", which is not a verdict about this commit --
 # fall through to the next check exactly as a clean 0 does. Blocking on it
 # means being unable to commit while offline, which is how a hook gets
 # deleted; only a real 1 or 2 stops the commit here.
@@ -633,7 +773,7 @@ if [ "$status" -ne 0 ] && [ "$status" -ne 3 ]; then
   exit "$status"
 fi
 
-npx -y jev-lint commits --staged --fail-on error
+${run("commits --staged")}
 status=$?
 if [ "$status" -ne 0 ] && [ "$status" -ne 3 ]; then
   exit "$status"
@@ -651,22 +791,20 @@ fi
  * reason: a failed request is not a verdict, and blocking the push on one
  * is how a hook gets deleted rather than fixed.
  */
-export function initialPushHook(): string {
+export function initialPushHook(cloud = false): string {
+  const { setup, run } = hookCommands("commit review", cloud);
   return `#!/bin/sh
 # jev-lint pre-push hook, written by \`jev-lint init --pre-push\`.
 #
 # Judges the commits not yet on the upstream -- does each message describe
 # its diff -- prints every finding, and blocks the push only on a rule with
 # \`severity: error\`. Skip it once with \`git push --no-verify\`.
-if [ -z "$TYPESAFE_API_KEY" ] && [ -z "$TYPESAFEAI_API_KEY" ] && [ -z "$OPENROUTER_API_KEY" ] && [ -z "$GEMINI_API_KEY" ]; then
-  echo "jev-lint: no API key in the environment, skipping the commit review" >&2
-  exit 0
-fi
-if ! git rev-parse --abbrev-ref '@{upstream}' >/dev/null 2>&1; then
+if ! ${hasUpstream}; then
   echo "jev-lint: no upstream for this branch yet, skipping the commit review" >&2
   exit 0
 fi
-npx -y jev-lint commits '@{upstream}..HEAD' --fail-on error
+${setup}
+${run("commits '@{upstream}..HEAD'")}
 status=$?
 # 3 is "the requests failed", which is not a verdict about this push.
 # Blocking on it means being unable to push while offline, which is how

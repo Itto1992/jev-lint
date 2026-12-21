@@ -133,7 +133,9 @@ answers.
 | `commits [range]` | judge each non-merge commit with the git rules: a `subject: commit` rule judges the message against the diff, a `subject: change` rule judges the change against the `AGENTS.md` in that commit's own tree (falling back to `CLAUDE.md` if absent; a commit whose tree holds neither produces no change subject, and the run says how many); the range is a positional (`main..HEAD`), else `--base <ref>`, else `@{upstream}..HEAD`. Findings are `<sha>:1`, named by short sha and subject line in every format. `--retry`, `--loose`, `--explain` and the cache apply; the cache keys on message and diff together |
 | `commits --staged` | the index as one change, for a pre-commit hook: `git diff --cached` is the change and `git show :AGENTS.md` the instructions (falling back to `:CLAUDE.md` if absent), so a staged edit to the document is judged as part of the change it arrives with. `subject: change` rules only -- there is no message yet |
 | `commits --squash [range] --message-file <path\|->` | the whole range as one change — the diff from its merge base — judged against that message: a pull request's description (`gh pr view --json title,body -q '.title+"\n\n"+.body' \| jev-lint commits --squash main..HEAD --message-file -`), a changelog entry. `--message <text>` inline. One subject, named by the range |
-| `init --pre-push` | write a hook running `commits '@{upstream}..HEAD' --fail-on error`; steps aside with no key or no upstream |
+| `init --pre-push` | write a hook running `commits '@{upstream}..HEAD' --fail-on error`; steps aside with no upstream |
+| `init --pre-commit --cloud-hook` / `init --pre-push --cloud-hook` | install a [Google Cloud hook](#google-cloud) using the repository's local CLI |
+| `init --pre-commit --revoke-cloud-hook` / `init --pre-push --revoke-cloud-hook` | remove [Cloud approval](use-hooks.md#install) for future runs of this hook in the current worktree, leaving the hook files in place |
 | `eval [dirs...]` | in a checkout of this repository, or over your own rule directories: run every `rules/<lang>/<id>/` suite (`--repeat n`, default 3), score at the shipped cutoff, compare with the baseline; `--accept` makes the run the baseline, `--accept-last` promotes the previous run without asking, `--replay` re-scores every baseline at the current cutoffs with no request and fails on a regression, a changed question, or a suite reported `blind` or `unstable` (see Calibrating) |
 | `--repeat <n>` / `--labels <path>` | `calibrate`: re-ask n times, fit against labels |
 | `--record <path>` | write a replayable run record — do this for anything you will quote |
@@ -143,7 +145,7 @@ answers.
 | `--show-subjects` | with `--dry-run`: list every subject with its line, node kind and captures |
 | `--format <fmt>` / `--json` / `--sarif` | `pretty`, `json`, `github`, `sarif`; `--json` is `--format json`. SARIF supports file-based check/review, scan, report and compatible replay results |
 | `--concurrency <n>` / `--batch-size <n>` | default 32 and 256; the client also paces its input tokens against the server's rate limit, see `JEV_LINT_TOKENS_PER_SECOND` |
-| `--model <id>` | Jev (default `jev-1.14.0`), [OpenRouter](model-comparison-2026-11.md#selecting-a-model) via `OPENROUTER_API_KEY` or `openrouter:<id>`, or [Google](#google-decisions-api) via `google:gemini-decision-1` or `google:gemini-decision-2` |
+| `--model <id>` | Jev (default `jev-1.14.0`), [OpenRouter](model-comparison-2026-11.md#selecting-a-model) via `OPENROUTER_API_KEY` or `openrouter:<id>`, [Google](#google-decisions-api) via `google:gemini-decision-1` or `google:gemini-decision-2`, or [Google Cloud](#google-cloud) via `google-cloud:gemini-decision-2` |
 | `--quiet` / `--no-color` | |
 
 | `--config <path>` | config file (default: the nearest `.jev-lint.yaml`, searching upwards — any spelling of it is recognised: with or without the dot, with or without the hyphen, `.yaml` or `.yml`; two spellings in one directory are an error, exit 2, since jev-lint will not guess which is in force); `--no-config` ignores it |
@@ -310,7 +312,7 @@ The library's `run({ rules, paths, model: "google:gemini-decision-2" })` uses
 the same Google client and model-specific cache paths as the CLI. If you
 supply your own `client`, pass its rule thresholds and cache path explicitly.
 
-Requests go to `https://generativelanguage.googleapis.com/v1beta/decisions`.
+The `google:` models use `https://generativelanguage.googleapis.com/v1beta/decisions`.
 The API supports yes/no, choice and score questions with text inputs.
 Structured state and instructions are serialized as text. Google checks use a
 separate verdict cache and the existing retry, timeout, cancellation and
@@ -350,6 +352,74 @@ for this integration. The split and answers are in
 [the calibration record](../experiments/models/2026-12-google-decisions/calibration.json).
 See the [December comparison](model-comparison-2026-12.md) for accuracy,
 request latency and cost on the shared Jev and Gemini fixtures.
+
+## Google Cloud
+
+Select `google-cloud:gemini-decision-2` in the CLI, configuration or
+library to use the [Google Cloud Decisions API](https://docs.cloud.google.com/gemini/platform/models/capabilities/decisions/developer-guide)
+(Preview). Enable billing and `aiplatform.googleapis.com` on the project.
+The caller needs `aiplatform.endpoints.predict`.
+
+In JavaScript, pass the selector as `model` to `run` or the audit `scan`,
+or as `clientOptions.model` to `scanDocuments`, `introspect`,
+`scanRelations` and `screenRelationWorkflow`. An explicit `client` takes
+precedence. Omit `apiKey` when `model` or `JEV_LINT_MODEL` selects Cloud.
+The direct `Jev` client rejects Cloud model IDs.
+
+Pin a Cloud-capable release of `jev-lint` in the project's lockfile and use
+that version locally and in CI. Before downgrading, remove `google-cloud:`
+selections from configuration, CLI arguments and `JEV_LINT_MODEL`. Check
+JavaScript callers too, including wrappers that set `model` in
+`run({ ...options, model: "google-cloud:gemini-decision-2" })`. Disable those
+calls or select the intended provider explicitly before loading the
+older package. With a Jev key present, older versions can interpret the
+selector as a Jev model name and send the input to the Jev endpoint.
+
+Unset `JEV_LINT_GOOGLE_CLOUD_PROJECT` in the hook environment. Stop active
+reviews before restoring older hooks. In each worktree, use the current
+version to revoke each hook's approval with
+`jev-lint init --pre-commit --revoke-cloud-hook` or
+`jev-lint init --pre-push --revoke-cloud-hook`.
+Follow the [hook migration steps](use-hooks.md#install) for older shims.
+Review local edits before replacing the tracked hooks with
+`jev-lint init --pre-commit --force` or `jev-lint init --pre-push --force`.
+
+Select the Cloud model in `.jev-lint.yaml` or `JEV_LINT_MODEL`. Each
+repository can enable the pre-commit and pre-push hooks independently.
+
+```sh
+./node_modules/.bin/jev-lint init --pre-commit --cloud-hook
+./node_modules/.bin/jev-lint init --pre-push --cloud-hook
+```
+
+The [hooks](use-hooks.md#install) require a root lockfile and the local
+CLI. When `JEV_LINT_GOOGLE_CLOUD_PROJECT` is set, the hook verifies the
+installation, including packaged rules and lockfiles, before the CLI reads
+the model selection. A failed check stops Git with exit code 2 even if you
+switched models. The verified CLI skips a known non-Cloud model and stops
+with exit code 2 if a configuration error prevents determining the model.
+After verifying an update, renew approval with the same `init` command
+and `--force`.
+
+For local use, sign in with the Google Cloud CLI to set up Application
+Default Credentials (ADC). Grant the user `serviceusage.services.use` on
+the project, which also supplies the quota for these requests.
+
+Setting `JEV_LINT_GOOGLE_CLOUD_PROJECT` lets a checkout select ADC for
+live CLI requests through its `model` setting. That setting takes
+precedence over `JEV_LINT_MODEL`. Review the configuration before sharing
+source inputs, or scope the project to one command and pass `--model`.
+
+```sh
+gcloud auth application-default login
+JEV_LINT_GOOGLE_CLOUD_PROJECT='your-project-id' \
+  ./node_modules/.bin/jev-lint run typescript/fn-name-promises src --model google-cloud:gemini-decision-2
+```
+
+`jev-lint` asks `gcloud` for an access token on the first live request.
+It sends the request to the project's global Decisions endpoint on
+`aiplatform.googleapis.com` and keeps a separate verdict cache per project.
+`doctor` checks for the local CLI and ADC file offline.
 
 ## Rule fields
 
@@ -1274,6 +1344,79 @@ zero or cached as clean. Cached and recorded verdicts are also checked at the
 gate. An incomplete attribution follow-up keeps the original finding and
 reports an error; only a complete set of usable negative answers can retract it.
 
+With caching enabled, a check saves its primary verdicts before asking
+about individual instructions. Google Cloud checks append newly answered
+instructions in a second save. If the process stops during that step, a
+rerun can resume from the saved verdicts. If a Cloud check cannot save its
+results, `--json` includes `cacheWriteFailed: true`. A blocking finding
+still exits `1`. An otherwise successful check exits `3`. For other providers,
+the CLI logs cache write failures to stderr and keeps the verdict exit code.
+
+If the provider [rejects the credential](audit-api.md), the runner stops
+pending requests. This applies during the initial verdicts, instruction
+checks and explanations. A change with a confirmed instruction violation
+can still block the run. A change awaiting confirmation is advisory, even
+when its whole-change verdict came from the cache.
+
+Outside Google Cloud, including with a custom Jev proxy, the ordinary
+cache stores only the whole-change verdict. On a later run without a
+credential refusal, an ordinary cache hit uses that verdict alone. It can
+block at the rule's cutoff without another request, even if the previous
+instruction check was interrupted. After restoring access, use `--force`
+(`force: true` in JavaScript) to check the instructions again.
+
+For Google Cloud, the cache retains each answered instruction, even when
+a later request fails. Concurrent checks of the same change with the same
+whole-change score combine answers for matching instruction questions.
+If two initial checks return different whole-change scores, each stays
+paired with its own evidence. A rerun prefers the pair that confirms a
+finding at the highest cutoff, breaking ties by whole-change score.
+If no pair confirms a finding at the current cutoff, the run completes
+the pending checks for scores at or above it. Each missing question is
+asked once for that change. Its answer fills only the gaps in the
+corresponding instruction evidence.
+
+A forced refresh starts a new set of answers. With caching enabled, each
+forced change check reserves a number by atomically renaming an empty directory
+in the cache's `.jev-lint-refresh/`. For each key, the highest reservation
+with a saved verdict wins, regardless of clock skew or completion order.
+This ordering covers writers sharing that directory. Independent copies
+can reserve the same number, so a unique ID breaks ties when merging them.
+A fresh checkout continues from the highest saved number. The first
+writer publishes the counter directory and its initial marker together.
+If an interrupted initialization left the directory empty, the next
+forced check recreates it. If registration fails, check write access
+and retry.
+
+Once the whole change reaches the cutoff, one instruction at or above it
+confirms the finding. Clearing it requires every instruction to score below
+the cutoff. An inconclusive change appears as an advisory with recovery steps
+in `nextCheck`. For Google Cloud, rerun to complete the checks or use
+`--force` (`force: true` in JavaScript) to refresh all verdicts.
+
+When recording Cloud changes, `--record` (`recordInstructions: true` in
+JavaScript) also checks instructions for changes below the cutoff. This
+can add requests and lets `replay` score those changes at lower cutoffs
+offline. If a change crosses the selected cutoff, replay counts an
+inconclusive instruction check as missing. Single-verdict records with
+instruction scores use `jev-lint-run-2`. When concurrent first checks
+produce different verdicts, `jev-lint-run-3` stores each score with the
+instruction answers for that score. Replay selects the pair at the requested
+cutoff using the same rule as a live check.
+
+The gap table and `replay --labels` use each valid whole-change score
+saved as the primary answer, even if an instruction check was interrupted.
+Changing the replay cutoff can change the reported findings while the
+sample for fitting stays the same. For repeated calibration runs, replay
+uses the mean of the recorded passes.
+
+Upgrade replay workers before upgrading the CLI that writes the records.
+A credential refusal can produce `jev-lint-run-2` records for changes
+even with an API key and a custom Jev proxy. The current reader accepts
+all three versions, including `jev-lint-run-1`. Earlier readers exit `2`
+on unknown versions. If you roll back, keep the producing CLI available
+to replay those records.
+
 These checks do not detect an attacker-influenced answer that fits the schema.
 Reviewed content can contain instructions intended to manipulate the model;
 JSON separation of state and questions does not prevent that. See
@@ -1431,6 +1574,8 @@ required for `.vibe` files, as with MoonBit. See
 [the dogfood report](internal/dogfood-vibe-lang-2026-09-24.md) for the measured
 coverage and current blind spots.
 
+### Default Jev verdict cache
+
 The verdict cache is the ledger directory `.jev-lint/verdicts/`, relative to
 the config's directory, and is meant to be committed: a run over the same
 commit answers from it, and CI lints from it with no API key. It is trusted
@@ -1438,6 +1583,14 @@ input -- anything that can add a file to it can silence a rule or invent a
 finding. A run that answers from it writes nothing; a run that learns adds one
 file of what it learned, so two branches that both learned something merge
 without a conflict. See [Judgment ledgers](#judgment-ledgers).
+
+The CLI and `run({ model })` use a project-specific directory for Google Cloud.
+With `run({ client })`, the caller chooses the directory. The cache key
+includes the client's project even when several projects share a directory
+or the same strict cache settings. A custom Cloud client must identify its
+project as `google-cloud:gemini-decision-2@<project-id>` in `client.model`
+when persisting verdicts or document judgments. A Cloud change check can
+append two files, one for primary verdicts and one for instruction answers.
 
 `JEV_LINT_CACHE` selects a verdict cache for the current environment. The
 priority is `--cache` / `-c`, then a non-empty `JEV_LINT_CACHE`, then the
@@ -1477,18 +1630,38 @@ line sorted by key.
   probabilities. `docs --resample` asks again on purpose.
 - **Nothing derived is stored.** Coverage, status and counts are recomputed
   from the current inputs on every read.
-- **The latest answer of a key wins**, by its recorded time. Merging two
-  branches is the union of their files and needs no resolution.
-- **Reading never fails a run.** A malformed line, a foreign schema or an
-  unreadable file is a miss, reported on stderr.
+- **The latest answer of a key wins** by its recorded time, except for
+  Cloud instruction checks, which keep verdicts paired with their evidence
+  and order forced refreshes by reservation. Branches merge by file union.
+- **Unreadable entries are misses.** A malformed line or unreadable file
+  produces a warning. Readers skip other namespaces.
+
+Google Cloud verdicts and document judgments each use a dedicated ledger
+namespace so older CLIs leave them intact during compaction. Cloud
+document judgments share a directory with other providers. In the
+library, `loadDocumentLedger(dir, client.model)` selects the project's
+model for `replayDocuments(input, ledger)`. Pass `{ model }` as the third
+argument to replay a different project's answers from the same ledger.
+If compaction removes files while a Cloud reader opens them, the reader
+reloads the directory. After three interrupted reads, a Cloud check or
+document scan stops before submitting content. Retry once compaction
+finishes.
 
 `jev-lint ledger compact` folds a ledger's files into one. With
-`--document-manifest`, only the answers that manifest still asks for are
-kept, and an incomplete snapshot (a missing source or selector) refuses to
-compact rather than drop answers it cannot see. Without a manifest, the
+`--document-manifest`, it prunes obsolete answers to the default question
+for the selected model and, on Google Cloud, the selected project. It
+keeps answers to other questions, answers for other models or projects,
+and older entries missing the model or question digest. An incomplete
+snapshot (a missing source or selector) prevents compaction. Without a manifest, the
 verdict cache loses only duplicates. Run it on the main branch: it removes
 only the files it read, and entries keep their time, so a branch that adds a
 file meanwhile still merges cleanly. `--dry-run` prints the counts.
+
+Compaction takes an exclusive lock in the ledger directory and checks
+that its input files still exist. If another compaction is running or has
+replaced those files, rerun the command when it finishes. After an
+interrupted run, remove the empty `.jev-lint-compact.lock` directory only
+after verifying that no compaction is running in that ledger.
 
 ## Upgrading from 0.9
 

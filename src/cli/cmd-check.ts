@@ -14,7 +14,8 @@ import type { Log, Options } from "./args.ts";
 import { printDryRun } from "./dry-run.ts";
 import type { Targets } from "./targets.ts";
 import { formatSarif } from "../sarif.ts";
-import { configuredClient } from "./context.ts";
+import { CLOUD_HOOK_REFUSED } from "../config.ts";
+import { configuredClient, stagedCloudMode } from "./context.ts";
 
 export async function cmdCheck(
   rules: Rule[],
@@ -43,6 +44,7 @@ export async function cmdCheck(
     batchSize: opts.batchSize,
     retry: opts.retry,
     explain: opts.explain,
+    recordInstructions: !!opts.record,
     loose: opts.loose,
     model: opts.model,
     languages: opts.languages,
@@ -83,5 +85,6 @@ export async function cmdCheck(
 
   // A nonblocking finding does not make an incomplete run successful.
   if (blocks(result.findings, opts.failOn)) return 1;
-  return result.errors?.length || result.stats.missing > 0 ? 3 : 0;
+  if (result.credentialRefused && !commitsRange && stagedCloudMode(opts) === "live") return CLOUD_HOOK_REFUSED;
+  return result.cacheWriteFailed || result.errors?.length || result.stats.missing > 0 ? 3 : 0;
 }

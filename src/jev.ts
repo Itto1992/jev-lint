@@ -20,11 +20,15 @@
  * approximate.
  */
 import { estimateTokens } from "./batch.ts";
-import { RequestControl, type RequestControls } from "./request-control.ts";
+import { abortable, RequestControl, type RequestControls } from "./request-control.ts";
 import type { Question, Spend, SystemOneResponse } from "./types.ts";
 
 export const DEFAULT_BASE_URL = "https://api.typesafe.ai";
 export const DEFAULT_MODEL = "jev-1.14.0";
+
+export function isCloudModel(model?: string | null): boolean {
+  return !!model?.startsWith("google-cloud:");
+}
 
 /**
  * Where the key and the endpoint come from, in order.
@@ -57,8 +61,8 @@ export class JevError extends Error {
   status: number;
   kind: JevErrorKind;
 
-  constructor(message: string, { status = 0, kind = "other" }: { status?: number; kind?: JevErrorKind } = {}) {
-    super(message);
+  constructor(message: string, { status = 0, kind = "other", ...options }: ErrorOptions & { status?: number; kind?: JevErrorKind } = {}) {
+    super(message, options);
     this.name = "JevError";
     this.status = status;
     // "too_big"   -> send fewer questions (the only recoverable 400)
@@ -233,7 +237,87 @@ export interface AskClient {
   model: string;
   servedModel: string | null;
   readonly spent: Spend;
-  askSplitting(state: unknown, questions: Record<string, Question>): Promise<SystemOneResponse>;
+  askSplitting(state: unknown, questions: Record<string, Question>, untilRefused?: AbortSignal): Promise<SystemOneResponse>;
+}
+
+class InterruptedRetry extends Error {
+  readonly refusal: JevError;
+
+  constructor(failure: JevError, refusal: JevError) {
+    super(failure.message, { cause: failure });
+    this.refusal = refusal;
+  }
+}
+
+class SplitFailure extends JevError {
+  readonly completed: SystemOneResponse;
+
+  constructor(cause: unknown, completed: SystemOneResponse) {
+    super(cause instanceof Error ? cause.message : "Split request failed", {
+      cause, ...(cause instanceof JevError && { kind: cause.kind, status: cause.status }),
+    });
+    this.completed = completed;
+  }
+}
+
+interface RequestSession {
+  pending: Set<Promise<void>>;
+  stopped: AbortSignal;
+  stop(error: JevError): void;
+}
+
+const sessions = new WeakMap<AbortSignal, RequestSession>();
+
+function holdDispatch(pending: Set<Promise<void>>) {
+  let resume!: () => void;
+  const check = new Promise<void>(resolve => { resume = resolve; });
+  pending.add(check);
+  return () => {
+    pending.delete(check);
+    resume();
+  };
+}
+
+export function requestSession(client: AskClient) {
+  const refusal = new AbortController();
+  const session: RequestSession = {
+    pending: new Set(), stopped: refusal.signal,
+    stop(error) { refusal.abort(error); },
+  };
+  sessions.set(refusal.signal, session);
+  async function askBatch(state: unknown, questions: Record<string, Question>): Promise<{ response: SystemOneResponse; failure?: SplitFailure }> {
+    session.stopped.throwIfAborted();
+    try {
+      return { response: await client.askSplitting(state, questions, refusal.signal) };
+    } catch (error) {
+      if (error instanceof InterruptedRetry) throw error.cause;
+      const reason = error instanceof SplitFailure ? error.cause : error;
+      if (reason instanceof JevError && reason.kind === "auth") session.stop(reason);
+      if (error instanceof SplitFailure) return { response: error.completed, failure: error };
+      throw error;
+    }
+  }
+  return {
+    get refused() { return session.stopped.aborted; },
+    askBatch,
+    async askSplitting(state: unknown, questions: Record<string, Question>): Promise<SystemOneResponse & { refusal?: JevError }> {
+      const { response, failure } = await askBatch(state, questions);
+      if (!failure) return response;
+      if (failure.cause instanceof JevError && failure.cause.kind === "auth") return { ...response, refusal: failure.cause };
+      throw failure.cause;
+    },
+  };
+}
+
+interface PreparedRequest {
+  transport: typeof fetch;
+  isCurrent?: () => boolean;
+}
+
+interface DispatchSlot {
+  release(): void;
+  delay(): number;
+  dispatch(): void;
 }
 
 export class Jev implements AskClient {
@@ -300,6 +384,14 @@ export class Jev implements AskClient {
     return this.pacer.rate;
   }
 
+  protected static async readProviderJson(response: Response, provider: string): Promise<unknown> {
+    try { return await response.json(); }
+    catch (cause) {
+      const detail = cause instanceof SyntaxError ? "returned invalid JSON" : "response body could not be read";
+      throw new JevError(`${provider} ${detail}`, { status: response.status, cause });
+    }
+  }
+
   /**
    * What a failed status means for the caller.
    *
@@ -309,16 +401,30 @@ export class Jev implements AskClient {
    * (402) -- and it is the same answer for every batch and every pass, so the
    * runner stops on the first one rather than collecting it 69 times.
    *
-   * A 403 that is an HTML page is the exception: that is a proxy or web
-   * application firewall in front of the API refusing this one request by
-   * its content, and every other batch may still be answered. Taking it as
-   * `auth` once stopped a run after one batch and left most of it unasked.
+   * A proxy can refuse a single request with an HTML 403, even under
+   * a JSON content type.
    */
-  static classify(status: number, body: string): JevErrorKind {
+  static classify(status: number, body: string, headers?: Headers): JevErrorKind {
     if (status === 400 && body.includes("max_tokens_exceeded")) return "too_big";
-    if (status === 403 && isHtml(body)) return "other";
+    if (status === 403 && isHtml(body, headers)) return "other";
     if (status === 401 || status === 402 || status === 403) return "auth";
     return "other";
+  }
+
+  private responseKind(response: Response, body: string | null): JevErrorKind {
+    const { status, headers } = response;
+    if (status !== 403) return Jev.classify(status, body ?? "", headers);
+    const challenged = bearerRefusal(headers.get("www-authenticate") ?? "");
+    if (!challenged && (body === null || isHtml(body, headers))) return "other";
+    return this.forbiddenKind(response, body, challenged);
+  }
+
+  protected get customJevProxy(): boolean {
+    return this.endpointIdentity === this.baseUrl && this.baseUrl !== DEFAULT_BASE_URL;
+  }
+
+  protected forbiddenKind(_response: Response, _body: string | null, challenged: boolean): JevErrorKind {
+    return this.customJevProxy && !challenged ? "other" : "auth";
   }
 
   get spent(): Spend {
@@ -341,62 +447,148 @@ export class Jev implements AskClient {
 
   protected estimateUsd(tokens: number): number { return (tokens / 1_000_000) * USD_PER_MTOK; }
   protected measuredUsd(tokens: number, _usage: unknown): number { return this.estimateUsd(tokens); }
-  protected waitForRequest(ms: number): Promise<void> { return this.control.wait(ms); }
-  protected async beforeRequest(): Promise<void> {}
+  protected waitForRequest(ms: number, signal?: AbortSignal): Promise<void> { return this.control.wait(ms, signal); }
+  protected reserveSlot?(signal: AbortSignal): Promise<DispatchSlot | undefined>;
+  protected async beforeRequest(_signal: AbortSignal): Promise<PreparedRequest | void> {}
+  protected httpErrorDetail(_status: number, body: string, _kind?: JevErrorKind): string { return body.slice(0, 240); }
   get endpointIdentity(): string { return this.baseUrl; }
 
-  /** One request: one state, N questions, N answers. */
-  async ask(state: unknown, questions: Record<string, Question>): Promise<SystemOneResponse> {
+  protected checkCredentials(): void {
+    if (isCloudModel(this.model)) throw new JevError("Use the Google Cloud selector on run or a scan instead of the direct Jev client", { kind: "auth" });
     if (!this.apiKey) {
       throw new JevError(`no API key; ${API_KEY_SETUP}`, { kind: "auth" });
     }
+  }
+
+  /** One request: one state, N questions, N answers. */
+  async ask(state: unknown, questions: Record<string, Question>, untilRefused?: AbortSignal): Promise<SystemOneResponse> {
+    this.checkCredentials();
     const names = Object.keys(questions);
     if (names.length === 0) return { answers: {}, usage: { input_tokens: 0 } };
 
     const body = JSON.stringify({ model: this.model, state, questions });
     if (this.onRequest) this.onRequest(body);
 
-    let last = new JevError("no attempt made");
     const estimated = estimateTokens({ model: this.model, state, questions });
 
     // Two budgets: `retries` for failures of the request (network, 5xx),
     // `rateLimitRetries` for the server saying "not now". A 429 is answered
     // in 20 ms upstream and means nothing about the request, so it is
     // counted, waited out at a lower rate, and sent again.
+    const signal = untilRefused ? AbortSignal.any([this.control.signal, untilRefused]) : this.control.signal;
+    const session = untilRefused && sessions.get(untilRefused);
     let attempt = 0;
     let limited = 0;
+    const waitToRetry = async (failure: JevError, ms: number) => {
+      try { await this.control.wait(ms, signal); }
+      catch (cause) {
+        if (cause instanceof JevError && cause === session?.stopped.reason && this.customJevProxy) {
+          throw new InterruptedRetry(failure, cause);
+        }
+        throw cause;
+      }
+    };
+    const retry = async (error: JevError, retryAfter: string | null = null) => {
+      if (session?.stopped.aborted) throw error;
+      signal.throwIfAborted();
+      if (error.kind !== "transient" || attempt >= this.retries) throw error;
+      this.retried += 1;
+      await waitToRetry(error, backoff(attempt++, retryAfter));
+    };
     for (;;) {
-      await this.beforeRequest();
-      await this.pacer.take(estimated, this.control.signal);
-      await this.control.authorize(estimated, this.estimateUsd(estimated));
+      signal.throwIfAborted();
+      let prepared: PreparedRequest | void;
+      try {
+        prepared = await abortable(this.beforeRequest(signal), signal);
+      } catch (cause) {
+        signal.throwIfAborted();
+        if (cause instanceof JevError) await retry(cause);
+        else if (cause instanceof DOMException && cause.name === "TimeoutError") {
+          await retry(new JevError("Request preparation timed out", { kind: "transient", cause }));
+        } else throw cause;
+        continue;
+      }
+      await this.pacer.take(estimated, signal);
+      let slot: DispatchSlot | undefined;
+      let release: (() => void) | undefined;
+      let committed = false;
+      try {
+        if (this.reserveSlot) slot = await this.reserveSlot(signal);
+        const reservation = await this.control.reserve(estimated, this.estimateUsd(estimated), signal);
+        release = reservation.release;
+        for (;;) {
+          if (session?.pending.size) await abortable(Promise.all(session.pending), signal);
+          else {
+            const delay = slot?.delay() ?? 0;
+            if (delay <= 0) break;
+            await this.waitForRequest(delay, signal);
+          }
+          await reservation.revalidate();
+        }
+        if (prepared?.isCurrent?.() === false) continue;
+        signal.throwIfAborted();
+        reservation.commit();
+        committed = true;
+      } finally {
+        if (!committed) {
+          release?.();
+          slot?.release();
+          this.pacer.settle(estimated, 0);
+        }
+      }
+      const transport = prepared?.transport ?? this.transport;
       const started = Date.now();
       const ac = new AbortController();
       const timer = setTimeout(() => ac.abort(), this.timeoutMs);
+      const transportSignal = AbortSignal.any([ac.signal, this.control.signal]);
       let res;
       try {
-        res = await this.transport(`${this.baseUrl}/v1/systemone`, {
+        slot?.dispatch();
+        res = await transport(`${this.baseUrl}/v1/systemone`, {
           method: "POST",
           headers: {
             authorization: `Bearer ${this.apiKey}`,
             "content-type": "application/json",
           },
           body,
-          signal: AbortSignal.any([ac.signal, this.control.signal]),
+          signal: transportSignal,
         });
       } catch (err: unknown) {
         clearTimeout(timer);
         this.control.signal.throwIfAborted();
-        last = new JevError(`network: ${String(err).slice(0, 200)}`, { kind: "transient" });
-        if (attempt === this.retries) break;
-        attempt += 1;
-        this.retried += 1;
-        await backoff(attempt - 1, null, this.control);
+        await retry(err instanceof JevError ? err : new JevError(`network: ${String(err).slice(0, 200)}`, { kind: "transient" }));
         continue;
       }
-      clearTimeout(timer);
-
-      const text = await res.text();
-      if (res.ok) {
+      const proxyRefusal = res.status === 403 && this.customJevProxy && this.responseKind(res, null) === "auth";
+      if (session && (res.status === 401 || res.status === 402 || proxyRefusal)) {
+        clearTimeout(timer);
+        const detail = this.httpErrorDetail(res.status, "", "auth") || (res.status === 402 ? "check account credits" : "check credentials");
+        const refusal = new JevError(`HTTP ${res.status}: ${detail}`, { status: res.status, kind: "auth" });
+        session.stop(refusal);
+        void res.body?.cancel().catch(() => {});
+        throw refusal;
+      }
+      const resume = session && res.status === 403 ? holdDispatch(session.pending) : undefined;
+      let text = "";
+      let readError: JevError | undefined;
+      try {
+        const body = res.status === 403 && res.body
+          ? new Response(res.body.pipeThrough(new TransformStream(), { signal: transportSignal }))
+          : res;
+        text = await body.text();
+      } catch (cause) {
+        this.control.signal.throwIfAborted();
+        const timedOut = res.ok && ac.signal.aborted;
+        readError = new JevError(`HTTP ${res.status}: ${timedOut ? "response body timed out" : "could not read response body"}`, {
+          cause,
+          status: res.status,
+          kind: this.responseKind(res, null),
+        });
+      } finally {
+        clearTimeout(timer);
+        resume?.();
+      }
+      if (res.ok && !readError) {
         const parsed = JSON.parse(text);
         if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) throw new JevError("invalid response envelope");
         if (parsed.usage !== undefined) {
@@ -415,27 +607,23 @@ export class Jev implements AskClient {
         return parsed;
       }
 
-      const proxied = res.status === 403 && isHtml(text) ? " (an HTML page, not from the API: a proxy or firewall refused this request by its content)" : "";
-      last = new JevError(`HTTP ${res.status}${proxied}: ${text.slice(0, 240)}`, {
-        status: res.status,
-        kind: Jev.classify(res.status, text),
+      const kind = readError?.kind ?? this.responseKind(res, text);
+      const proxied = res.status === 403 && kind === "other" && isHtml(text, res.headers) ? " (an HTML page, not from the API: a proxy or firewall refused this request by its content)" : "";
+      const failure = readError ?? new JevError(`HTTP ${res.status}${proxied}: ${this.httpErrorDetail(res.status, text, kind)}`, {
+        status: res.status, kind,
       });
+      if (resume && kind === "auth") session?.stop(failure);
       if (res.status === 429) {
         this.pacer.throttled();
         this.rateLimited += 1;
-        if (limited === this.rateLimitRetries) break;
+        if (limited === this.rateLimitRetries || session?.stopped.aborted) throw failure;
         limited += 1;
-        await rateLimitWait(limited, this.rateLimitWaitMs, res.headers.get("retry-after"), this.control);
+        await waitToRetry(failure, rateLimitWait(limited, this.rateLimitWaitMs, res.headers.get("retry-after")));
         continue;
       }
-      const transient = res.status >= 500;
-      if (!transient || attempt === this.retries) break;
-      last.kind = "transient";
-      attempt += 1;
-      this.retried += 1;
-      await backoff(attempt - 1, res.headers.get("retry-after"), this.control);
+      if (res.status >= 500) failure.kind = "transient";
+      await retry(failure, res.headers.get("retry-after"));
     }
-    throw last;
   }
 
   /**
@@ -444,27 +632,41 @@ export class Jev implements AskClient {
    * SOURCE alone exceeds the 32Ki state budget cannot be rescued here -- the
    * batch planner has to have shrunk the state itself.
    */
-  async askSplitting(state: unknown, questions: Record<string, Question>): Promise<SystemOneResponse> {
+  async askSplitting(state: unknown, questions: Record<string, Question>, untilRefused?: AbortSignal): Promise<SystemOneResponse> {
     const names = Object.keys(questions);
     try {
-      return await this.ask(state, questions);
+      return await this.ask(state, questions, untilRefused);
     } catch (err: unknown) {
       if (!(err instanceof JevError) || err.kind !== "too_big" || names.length < 2) throw err;
-      this.splits += 1;
-      const half = Math.ceil(names.length / 2);
-      const merged: SystemOneResponse = {
-        answers: {},
-        usage: { input_tokens: 0, output_tokens: 0 },
-      };
-      for (const part of [names.slice(0, half), names.slice(half)]) {
-        const subset = Object.fromEntries(part.map((n) => [n, questions[n]]));
-        const res = await this.askSplitting(state, subset);
-        Object.assign(merged.answers!, res.answers);
-        merged.usage!.input_tokens! += res.usage?.input_tokens ?? 0;
-        merged.usage!.output_tokens! += res.usage?.output_tokens ?? 0;
-      }
-      return merged;
+      return this.askParts(state, questions, Math.ceil(names.length / 2), untilRefused);
     }
+  }
+
+  protected async askParts(state: unknown, questions: Record<string, Question>, size: number, untilRefused?: AbortSignal) {
+    const entries = Object.entries(questions);
+    const inSession = untilRefused && sessions.has(untilRefused);
+    const merged: SystemOneResponse = { answers: {}, usage: { input_tokens: 0, output_tokens: 0 } };
+    let completed = false;
+    const collect = (part: SystemOneResponse) => {
+      completed = true;
+      Object.assign(merged.answers!, part.answers);
+      merged.usage!.input_tokens! += part.usage?.input_tokens ?? 0;
+      merged.usage!.output_tokens! += part.usage?.output_tokens ?? 0;
+      if (part.model) merged.model = part.model;
+    };
+    this.splits += Math.ceil(entries.length / size) - 1;
+    for (let i = 0; i < entries.length; i += size) {
+      try {
+        untilRefused?.throwIfAborted();
+        collect(await this.askSplitting(state, Object.fromEntries(entries.slice(i, i + size)), untilRefused));
+      } catch (error) {
+        if (error instanceof SplitFailure) collect(error.completed);
+        const cause = error instanceof SplitFailure ? error.cause : error instanceof InterruptedRetry ? error.refusal : error;
+        if (!completed || (!inSession && !(cause instanceof JevError && cause.kind === "auth"))) throw error;
+        throw new SplitFailure(cause, merged);
+      }
+    }
+    return merged;
   }
 }
 
@@ -474,25 +676,43 @@ export class Jev implements AskClient {
  * growing by half per repeat, jittered so a burst of refused requests does
  * not come back as a burst, capped at 5 s.
  */
-function rateLimitWait(nth: number, baseMs: number, retryAfter?: string | null, control = new RequestControl()): Promise<void> {
+function rateLimitWait(nth: number, baseMs: number, retryAfter: string | null): number {
   const hinted = retryAfter ? Number.parseFloat(retryAfter) * 1000 : Number.NaN;
-  const wait = Number.isFinite(hinted)
+  return Number.isFinite(hinted)
     ? hinted
     : Math.min(5_000, baseMs * 1.5 ** (nth - 1)) * (0.5 + Math.random());
-  return control.wait(wait);
 }
 
 /** The API answers in JSON; a body that opens with markup came from something in front of it. */
-function isHtml(body: string): boolean {
-  return /^\s*</.test(body);
+function isHtml(body: string, headers?: Headers): boolean {
+  return /^\s*</.test(body) || headers?.get("content-type")?.split(";")[0].trim().toLowerCase() === "text/html";
 }
 
-function backoff(attempt: number, retryAfter?: string | null, control = new RequestControl()): Promise<void> {
+function bearerRefusal(header: string): boolean {
+  const fields = /((?:[^",]|"(?:[^"\\]|\\.)*")*)(?:,|$)/gy;
+  let bearer = false;
+  for (const [, raw] of header.matchAll(fields)) {
+    const field = raw.trim();
+    if (!field) continue;
+    const parameter = /^(?:([^\s=]+)\s+)?([^\s=]+)\s*=\s*(.+)$/.exec(field);
+    if (!parameter) {
+      bearer = /^Bearer$/i.test(field);
+      continue;
+    }
+    const [, scheme, name, value] = parameter;
+    if (scheme) bearer = scheme.toLowerCase() === "bearer";
+    if (!bearer || name.toLowerCase() !== "error") continue;
+    const error = value.startsWith('"') && value.endsWith('"') ? value.slice(1, -1).replace(/\\(.)/g, "$1") : value;
+    if (error === "insufficient_scope" || error === "invalid_token") return true;
+  }
+  return false;
+}
+
+function backoff(attempt: number, retryAfter: string | null): number {
   const hinted = retryAfter ? Number.parseFloat(retryAfter) * 1000 : Number.NaN;
-  const wait = Number.isFinite(hinted)
+  return Number.isFinite(hinted)
     ? hinted
     : Math.min(20_000, 500 * 2 ** attempt) * (0.5 + Math.random());
-  return control.wait(wait);
 }
 
 /** Bounded-concurrency map that preserves input order. */

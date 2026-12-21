@@ -4,6 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parse } from "yaml";
 import { Jev } from "../src/jev.ts";
+import { Gemini } from "../src/gemini.ts";
+import { stubCloudLogin } from "./builders.ts";
 import { loadRules, shippedRulesPath } from "../src/rules.ts";
 import { prepareIntrospection, introspect, parseIntrospectionReport, introspectionConfig, INTROSPECTION_QUESTION } from "../src/introspection.ts";
 import { test, testAsync } from "./harness.ts";
@@ -35,6 +37,39 @@ test("introspection: inventory finds applicable catalog rules without reading co
     assert.ok(!input.files.some((f) => f.path.startsWith("node_modules/") || f.path === ".env"));
   } finally { f.close(); }
 });
+await testAsync("introspection: invalid Cloud routing fails before transmitting inventory", async () => {
+  const f = fixture();
+  try {
+    const input = prepareIntrospection({ cwd: f.cwd, rules: f.rules });
+    await assert.rejects(introspect(input, { clientOptions: {
+      model: "google-cloud:gemini-decision-2", baseUrl: "https://proxy.example.org", fetch: async () => Response.json({}),
+    } }), /endpoint/);
+  } finally { f.close(); }
+});
+
+await testAsync("introspection: keep completed Cloud decisions when a later split is refused", async () => {
+  const f = fixture(), restore = stubCloudLogin(f.cwd);
+  try {
+    const input = prepareIntrospection({ cwd: f.cwd, rules: f.rules });
+    let completed = 0;
+    const client = new Gemini({ cloudProject: "lint-project", model: "gemini-decision-2", fetch: async (_, init) => {
+      const keys = Object.keys(JSON.parse(String(init?.body)).questions);
+      if (keys.length === input.candidates.length) return new Response("max_tokens_exceeded", { status: 400 });
+      if (completed) return Response.json({ error: { status: "PERMISSION_DENIED" } }, { status: 403 });
+      completed = keys.length;
+      return Response.json({ answers: Object.fromEntries(keys.map(key => [key, { type: "choice", choice: "enable", confidence: 1,
+        probabilities: { enable: 1, defer: 0, skip: 0, insufficient_context: 0 } }])), usage: { total_input_tokens: 10, total_output_tokens: 0 } });
+    } });
+    const report = await introspect(input, { client });
+    assert.ok(completed > 0 && completed < input.candidates.length);
+    assert.equal(report.status, "partial");
+    assert.equal(report.coverage.enabled, completed);
+    assert.equal(report.usage.requests, 1);
+    assert.deepEqual(report.errors, input.candidates.slice(completed).map(({ key }) => ({ key, code: "request-failed" })));
+    assert.deepEqual(parseIntrospectionReport(report, input), report);
+  } finally { restore(); f.close(); }
+});
+
 await testAsync("introspection: complete choices render only known enabled rules with shipped settings", async () => {
   const f = fixture();
   try {

@@ -2,7 +2,8 @@ import { lstatSync, readFileSync } from "node:fs";
 import { resolve, basename } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { stringify } from "yaml";
-import { Jev, type AskClient, type JevOptions } from "./jev.ts";
+import type { AskClient, JevOptions } from "./jev.ts";
+import { createLibraryClient, scanSession } from "./model.ts";
 import { explainScope } from "./scope.ts";
 import { SKIPPED_DIRECTORIES } from "./files.ts";
 import { cutoffFor, ruleTextHash } from "./rules.ts";
@@ -95,12 +96,14 @@ function assemble(input: IntrospectionInput, judgments: IntrospectionReport["dec
 export async function introspect(raw: IntrospectionInput, { client, clientOptions, snapshotCheck, question: rawQuestion = INTROSPECTION_QUESTION }: {
   client?: AskClient; clientOptions?: JevOptions; snapshotCheck?: () => boolean | Promise<boolean>; question?: ChoiceQuestion;
 } = {}): Promise<IntrospectionReport> {
-  const input = parseIntrospectionInput(raw), question = prepareIntrospectionQuestion(rawQuestion); client ??= new Jev(clientOptions);
+  const input = parseIntrospectionInput(raw), question = prepareIntrospectionQuestion(rawQuestion); client ??= createLibraryClient(clientOptions);
   const before = { ...client.spent }, prepared = questions(input, question);
   let answers: Record<string, unknown> = {}, requestFailed = false;
   if (input.candidates.length) try {
     const metadata = { files: input.files, manifests: input.manifests, git: input.git, inventoryComplete: !input.issues.length && !input.omittedTrackedFiles };
-    answers = (await client.askSplitting(metadata, prepared)).answers ?? {};
+    const result = await scanSession(client).askSplitting(metadata, prepared);
+    answers = result.answers ?? {};
+    requestFailed = "refusal" in result && !!result.refusal;
   } catch { requestFailed = true; }
   const decisions = input.candidates.map((candidate, i) => ({ key: candidate.key, judgment: readIntrospectionJudgment(answers[`q${String(i).padStart(4, "0")}`]) }));
   const errors = decisions.filter((d) => !d.judgment).map((d) => ({ key: d.key, code: requestFailed ? "request-failed" as const : "unusable-answer" as const }));

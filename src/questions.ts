@@ -26,7 +26,7 @@
  */
 import { SCORE_LEVELS } from "./rules.ts";
 import { INLINE_LIMIT, SOURCE_BEARING_ARMS, truncate } from "./state.ts";
-import type { Answer, Choice, ChoiceQuestion, Question, Rule, RuleKind, Subject } from "./types.ts";
+import type { Answer, Choice, ChoiceQuestion, InstructionScores, Question, Rule, RuleKind, Subject } from "./types.ts";
 
 /** Stable question name, so answers can be matched back positionally. */
 export function questionId(i: number): string {
@@ -190,6 +190,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function inRange(value: unknown, maximum: number): value is number {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= maximum;
+}
+
+export function validInstructionScores(scores: unknown): scores is InstructionScores {
+  return Array.isArray(scores) && scores.every(score => score === null || inRange(score, 1));
 }
 
 function validProbabilities(value: unknown): boolean {

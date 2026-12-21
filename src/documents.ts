@@ -1,7 +1,9 @@
 import { isDeepStrictEqual } from "node:util";
-import { Jev, DEFAULT_MODEL, type AskClient, type JevOptions } from "./jev.ts";
+import { DEFAULT_MODEL, type AskClient, type JevOptions } from "./jev.ts";
+import { answeringModel, createLibraryClient, scanSession } from "./model.ts";
 import { relationDigest, readRelationJudgment, type RelationJudgment } from "./relation-contract.ts";
 import { Ledger } from "./ledger.ts";
+import { assertCloudCacheModel, CLOUD_MODEL, isCloudModel } from "./google-cloud.ts";
 import type { ChoiceQuestion } from "./types.ts";
 import { prepareQuestion } from "./relation-questions.ts";
 import { validateDocumentInput, type DocumentInput, type DocumentCandidate, type DocumentReport, type DocumentExcerpt } from "./document-contract.ts";
@@ -31,15 +33,28 @@ const candidate = (comparison: DocumentInput["comparisons"][number], judgment: D
  */
 export const DOCUMENT_LEDGER_NAMESPACE = "jev-lint-documents-judgments-1";
 export const DEFAULT_DOCUMENT_LEDGER = ".jev-lint/judgments";
-export interface DocumentLedgerValue { judgment: RelationJudgment; comparisonId: string; target: string }
-export type DocumentLedger = Ledger<DocumentLedgerValue>;
+export interface DocumentLedgerValue { judgment: RelationJudgment; comparisonId: string; target: string; model?: string; questionDigest?: string }
+export type DocumentLedger = Ledger<DocumentLedgerValue> & { readonly replayModel?: string | null };
 const readLedgerValue = (raw: unknown): DocumentLedgerValue | null => {
   if (!raw || typeof raw !== "object") return null;
   const v = raw as Partial<DocumentLedgerValue>;
   const judgment = readRelationJudgment({ ...(v.judgment as object | undefined), type: "choice" });
-  return judgment && typeof v.comparisonId === "string" && typeof v.target === "string" ? { judgment, comparisonId: v.comparisonId, target: v.target } : null;
+  if (!judgment || typeof v.comparisonId !== "string" || typeof v.target !== "string") return null;
+  return { judgment, comparisonId: v.comparisonId, target: v.target,
+    ...(typeof v.model === "string" && { model: v.model }),
+    ...(typeof v.questionDigest === "string" && { questionDigest: v.questionDigest }) };
 };
-export function loadDocumentLedger(dir: string = DEFAULT_DOCUMENT_LEDGER): DocumentLedger { return Ledger.load(dir, DOCUMENT_LEDGER_NAMESPACE, readLedgerValue); }
+function documentNamespace(model?: string | null): string {
+  return isCloudModel(model) ? "jev-lint-google-cloud-documents-judgments-1" : DOCUMENT_LEDGER_NAMESPACE;
+}
+export function loadDocumentLedger(dir: string = DEFAULT_DOCUMENT_LEDGER, model?: string | null): DocumentLedger {
+  const namespace = documentNamespace(model);
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const ledger = Ledger.load(dir, namespace, readLedgerValue);
+    if (!isCloudModel(model) || !ledger.changedDuringLoad) return Object.assign(ledger, { replayModel: model });
+  }
+  throw new Error("Cloud document ledger changed repeatedly while reading; retry after compaction finishes");
+}
 
 /**
  * What a recorded judgment answered: the comparison's declared identity and
@@ -73,32 +88,37 @@ export interface ScanDocumentsOptions {
   resample?: boolean;
 }
 export async function scanDocuments(raw: DocumentInput, { client, clientOptions, snapshotCheck, question: rawQuestion = DOCUMENT_QUESTION, ledger, resample = false }: ScanDocumentsOptions = {}): Promise<DocumentReport> {
-  const input = structuredClone(raw); validateDocumentInput(input); client ??= new Jev(clientOptions);
+  const input = structuredClone(raw); validateDocumentInput(input); client ??= createLibraryClient(clientOptions);
+  const model = client.model;
+  if (ledger && isCloudModel(model)) assertCloudCacheModel(model);
+  if (ledger && ledger.namespace !== documentNamespace(model)) throw new Error("Open the document ledger with loadDocumentLedger(dir, client.model)");
+  const requests = scanSession(client);
   const question = prepareQuestion(rawQuestion), questionDigest = relationDigest({ q0000: question });
   const before = { ...client.spent }, candidates: DocumentCandidate[] = [], errors: DocumentReport["errors"] = [];
   let reused = 0;
   for (const comparison of input.comparisons) {
-    const key = documentJudgmentKey(comparison, questionDigest, client.model);
+    const key = documentJudgmentKey(comparison, questionDigest, model);
     const recorded = ledger && !resample ? ledger.get(key) : null;
     if (recorded) { reused += 1; candidates.push(candidate(comparison, recorded.judgment, question)); continue; }
     let judgment: DocumentCandidate["judgment"] = null;
     try {
-      const answer = await client.askSplitting(comparison, { q0000: structuredClone(question) }); judgment = readRelationJudgment(answer.answers?.q0000);
+      const answer = await requests.askSplitting(comparison, { q0000: structuredClone(question) }); judgment = readRelationJudgment(answer.answers?.q0000);
       if (!judgment) errors.push({ comparisonId: comparison.id, code: "unusable-answer" });
     } catch { errors.push({ comparisonId: comparison.id, code: "request-failed" }); }
-    if (judgment && ledger) ledger.put(key, { judgment, comparisonId: comparison.id, target: comparison.target.path });
+    if (judgment && ledger) ledger.put(key, { judgment, comparisonId: comparison.id, target: comparison.target.path, model, questionDigest });
     candidates.push(candidate(comparison, judgment, question));
   }
   let changed = false;
   try { if (snapshotCheck) changed = !await snapshotCheck(); } catch { changed = true; }
-  return assemble(input, candidates, client.servedModel ?? (reused ? client.model : null), { requests: Math.max(0, client.spent.calls - before.calls), inputTokens: Math.max(0, client.spent.inputTokens - before.inputTokens), usd: Math.max(0, client.spent.usd - before.usd) }, errors, changed, question, reused);
+  return assemble(input, candidates, client.servedModel ?? (reused ? model : null), { requests: Math.max(0, client.spent.calls - before.calls), inputTokens: Math.max(0, client.spent.inputTokens - before.inputTokens), usd: Math.max(0, client.spent.usd - before.usd) }, errors, changed, question, reused);
 }
 
 /** The report the ledger alone supports, with no request: a comparison it has not answered is `unrecorded`. */
 export function replayDocuments(raw: DocumentInput, ledger: DocumentLedger, { model, question: rawQuestion = DOCUMENT_QUESTION }: { model?: string | null; question?: ChoiceQuestion } = {}): DocumentReport {
   const input = structuredClone(raw); validateDocumentInput(input);
   const question = prepareQuestion(rawQuestion), questionDigest = relationDigest({ q0000: question });
-  const asked = model ?? process.env.JEV_LINT_MODEL ?? DEFAULT_MODEL;
+  const selected = model ?? ledger.replayModel ?? process.env.JEV_LINT_MODEL ?? DEFAULT_MODEL;
+  const asked = selected === `google-cloud:${CLOUD_MODEL}` ? answeringModel(selected) : selected;
   const errors: DocumentReport["errors"] = [];
   const candidates = input.comparisons.map((comparison) => {
     const recorded = ledger.get(documentJudgmentKey(comparison, questionDigest, asked));

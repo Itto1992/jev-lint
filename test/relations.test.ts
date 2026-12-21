@@ -1,6 +1,11 @@
 import { strict as assert } from "node:assert";
 import { Jev } from "../src/jev.ts";
-import { scanRelations } from "../src/relations.ts";
+import { scanRelations, parseRelationReport } from "../src/relations.ts";
+import { Gemini } from "../src/gemini.ts";
+import { stubCloudLogin } from "./builders.ts";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { relationInputOf } from "./relation-fixtures.ts";
 import { type RelationChoice } from "../src/relation-contract.ts";
 import { testAsync } from "./harness.ts";
@@ -16,6 +21,39 @@ function clientOf(choice: RelationChoice | null = "contradicts", beforeSend?: ()
   } });
   return { client, bodies };
 }
+
+await testAsync("relations: invalid Cloud routing fails before transmitting excerpts", async () => {
+  let sent = 0;
+  const clientOptions = { model: "google-cloud:gemini-decision-2", baseUrl: "https://proxy.example.org",
+    fetch: async () => { sent++; return Response.json({}); } };
+  await assert.rejects(scanRelations(relationInputOf(), { clientOptions }), /endpoint/);
+  assert.equal(sent, 0);
+});
+
+await testAsync("relations: Cloud refusal keeps a completed split and stops later sends only for the refused credential", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "jev-relations-")), restore = stubCloudLogin(dir);
+  try {
+    const input = relationInputOf();
+    input.relations.push({ ...input.relations[0], id: "another-relation" });
+    for (const refused of [true, false]) {
+      let sent = 0;
+      const answer = { type: "choice", choice: "supports", confidence: 1,
+        probabilities: { supports: 1, contradicts: 0, unrelated: 0, insufficient_context: 0 } };
+      const client = new Gemini({ model: "gemini-decision-2", cloudProject: "lint-project", fetch: async () => {
+        if (++sent === 1 && refused) return new Response("max_tokens_exceeded", { status: 400 });
+        if (sent === (refused ? 3 : 1)) return Response.json(refused ? { error: { status: "PERMISSION_DENIED" } } : {}, { status: 403 });
+        return Response.json({ answers: { q0: answer, q1: answer }, usage: { total_input_tokens: 10, total_output_tokens: 0 } });
+      } });
+      const result = await scanRelations(input, { client });
+      assert.equal(sent, refused ? 3 : 2);
+      assert.equal(result.candidates[refused ? 0 : 1].judgment?.choice, "supports");
+      assert.equal(result.candidates[0].claimJudgment, null);
+      assert.equal(result.coverage.missing, refused ? 2 : 1);
+      assert.ok(result.errors.every(e => e.code === "request-failed"));
+      assert.deepEqual(parseRelationReport(result, input), result);
+    }
+  } finally { restore(); rmSync(dir, { recursive: true, force: true }); }
+});
 
 await testAsync("relations: detection preserves both citations without requiring executable repairs", async () => {
   const fixture = clientOf(); const input = relationInputOf();

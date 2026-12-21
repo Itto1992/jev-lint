@@ -672,6 +672,15 @@ export interface Batch {
 
 // ------------------------------------------------------------------ findings
 
+export type InstructionScores = (number | null)[];
+export interface InstructionVerdict {
+  value: number;
+  confidence: number | null;
+  instructionScores: InstructionScores;
+}
+export const INSTRUCTION_RUN_SCHEMA = "jev-lint-run-2";
+export const COMPETING_RUN_SCHEMA = "jev-lint-run-3";
+
 export interface Finding {
   matchStartByte?: number;
   matchEndByte?: number;
@@ -732,6 +741,8 @@ export interface Finding {
    * is retracted rather than printed, so this is never empty.
    */
   violates?: Array<{ file: string; line: number; breadcrumb: string; body: string; value: number }>;
+  instructionScores?: InstructionScores | null;
+  instructionAlternatives?: InstructionVerdict[];
 }
 
 export interface GateStats {
@@ -781,10 +792,27 @@ export interface GateResult {
 
 // --------------------------------------------------------------------- cache
 
-export interface CacheEntry {
+export interface LedgerOrder { at: string; file: string }
+
+export interface CachedAttribution {
+  digest: string;
+  values: InstructionScores;
+  orders?: (LedgerOrder | null)[];
+}
+
+export interface CachedVerdict {
   value: number;
   confidence: number | null;
   kind: RuleKind;
+  verdictOrder?: LedgerOrder;
+  attribution?: CachedAttribution;
+  otherAttributions?: CachedAttribution[];
+}
+
+export interface CacheEntry extends CachedVerdict {
+  instructionGeneration?: number;
+  instructionRefresh?: string;
+  otherColdVerdicts?: CachedVerdict[];
   rule?: string;
   draft?: string;
   arm?: StateArm;
@@ -838,6 +866,8 @@ export interface RunResult extends GateResult {
   batches: Batch[];
   cache?: unknown;
   errors?: RunError[];
+  credentialRefused?: boolean;
+  cacheWriteFailed?: boolean;
   stderr?: string;
   skippedByDiff?: number;
   /** Subjects under an `exclude` path, never judged. */

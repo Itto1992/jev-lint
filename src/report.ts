@@ -445,6 +445,7 @@ export function formatJson(result: ReportInput): string {
       retry: result.retry ?? 1,
       spent: result.spent,
       errors: result.errors ?? [],
+      ...(result.cacheWriteFailed && { cacheWriteFailed: true }),
       elapsedMs: result.elapsedMs,
     },
     null,

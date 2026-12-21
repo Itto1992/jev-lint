@@ -6,17 +6,18 @@
  * every run, so two branches that both learned something rewrote the same file
  * and Git could not merge them. The ledger is shaped so Git never has to:
  *
- *   - **Append-only files.** A run that learned something adds one new file,
+ *   - **Append-only files.** Each flush of new answers adds one file,
  *     named `<UTC time>-<random>.jsonl`; it never edits an earlier one. Two
- *     branches add two differently named files, and their merge is the union.
+ *     branches add differently named files, and their merge is the union.
  *   - **Content-addressed keys.** The caller's key covers what the model was
  *     shown and nothing else, so an unrelated edit retires no answer, and a key
  *     already in the ledger is never asked again. A re-run is not a re-roll.
  *   - **Self-contained entries, one per line, sorted by key.** No aggregate
  *     (counts, coverage, a digest of everything) is stored: those are derived
  *     on every read, and a stored one would be the line every branch edits.
- *   - **The latest answer of a key wins**, by its `at` time, so the union of
- *     two branches resolves without asking which branch was merged first.
+ *   - **The default order is by answer time.** A reader can order
+ *     refreshes and reconcile partial evidence, so an unanswered instruction in one
+ *     branch does not erase a confirmation on another.
  *
  * Files accumulate; `compact` folds the ones it read into one file, keeping
  * the latest entry of each key (and, given the live keys, only those). It
@@ -30,7 +31,8 @@
  * answer a question -- so it belongs in review, next to the rules.
  */
 import { randomBytes } from "node:crypto";
-import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import type { LedgerOrder } from "./types.ts";
+import { lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 export const LEDGER_SCHEMA = "jev-lint-ledger-1";
@@ -41,14 +43,21 @@ export interface CompactResult { kept: number; dropped: number; removed: string[
 export const MIGRATED_AT = "1970-01-01T00:00:00.000Z";
 
 const KEY = /^[\w.:-]{1,256}$/;
-const isTime = (v: unknown): v is string => typeof v === "string" && /^\d{4}-\d\d-\d\dT/.test(v) && Number.isFinite(Date.parse(v));
+export const isLedgerTime = (v: unknown): v is string => typeof v === "string" && /^\d{4}-\d\d-\d\dT/.test(v) && Number.isFinite(Date.parse(v));
 
 /** `20261122T010203004Z-1a2b3c4d.jsonl`: sorts chronologically, unique per writer. */
 export function ledgerFileName(at: Date = new Date()): string {
   return `${at.toISOString().replace(/[-:.]/g, "")}-${randomBytes(4).toString("hex")}.jsonl`;
 }
 
-interface Resolved<V> { at: string; value: V; file: string }
+export interface Resolved<V> extends LedgerOrder { value: V }
+type LedgerReader<V> = ((raw: unknown) => V | null) & {
+  merge?: (latest: Resolved<V>, earlier?: Resolved<V>) => Resolved<V>;
+};
+
+export function compareOrder(a: LedgerOrder, b: LedgerOrder): number {
+  return Date.parse(a.at) - Date.parse(b.at) || (a.file < b.file ? -1 : a.file > b.file ? 1 : 0);
+}
 
 export class Ledger<V> {
   readonly dir: string;
@@ -56,14 +65,20 @@ export class Ledger<V> {
   readonly loadErrors: string[] = [];
   /** The ledger files this instance read; compaction removes exactly these. */
   readonly sources: string[] = [];
+  private readonly missingDuringLoad: string[] = [];
   private readonly resolved = new Map<string, Resolved<V>>();
   private readonly pending = new Map<string, LedgerEntry<V>>();
+  private readonly merge?: LedgerReader<V>["merge"];
 
-  private constructor(dir: string, namespace: string) { this.dir = dir; this.namespace = namespace; }
+  private constructor(dir: string, namespace: string, merge?: LedgerReader<V>["merge"]) {
+    this.merge = merge;
+    this.dir = dir;
+    this.namespace = namespace;
+  }
 
   /** `read` validates one stored value; null makes the entry a miss. */
-  static load<V>(dir: string, namespace: string, read: (raw: unknown) => V | null): Ledger<V> {
-    const ledger = new Ledger<V>(dir, namespace);
+  static load<V>(dir: string, namespace: string, read: LedgerReader<V>): Ledger<V> {
+    const ledger = new Ledger<V>(dir, namespace, read.merge);
     let names: string[];
     try { names = readdirSync(dir).filter((n) => n.endsWith(".jsonl")).sort(); }
     catch (err) {
@@ -75,7 +90,11 @@ export class Ledger<V> {
       const path = join(dir, name);
       let lines: string[];
       try { if (!statSync(path).isFile()) continue; lines = readFileSync(path, "utf8").split("\n"); }
-      catch { ledger.loadErrors.push(`${path}: unreadable; ignoring it`); continue; }
+      catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "ENOENT") ledger.missingDuringLoad.push(path);
+        ledger.loadErrors.push(`${path}: unreadable; ignoring it`);
+        continue;
+      }
       let header: Partial<LedgerHeader> | null = null;
       try { header = JSON.parse(lines[0]); } catch { /* reported below */ }
       if (!header || header.schema !== LEDGER_SCHEMA) {
@@ -89,7 +108,7 @@ export class Ledger<V> {
         if (!line.trim()) continue;
         let raw: Partial<LedgerEntry<unknown>> | null = null;
         try { raw = JSON.parse(line); } catch { /* counted */ }
-        const value = raw && typeof raw.key === "string" && KEY.test(raw.key) && isTime(raw.at) ? read(raw.value) : null;
+        const value = raw && typeof raw.key === "string" && KEY.test(raw.key) && isLedgerTime(raw.at) ? read(raw.value) : null;
         if (!raw || value === null) { bad += 1; continue; }
         ledger.accept(raw.key!, { at: raw.at!, value, file: name });
       }
@@ -103,8 +122,8 @@ export class Ledger<V> {
     // The later instant wins -- parsed, so an offset time orders by when it
     // was, not by its text; on a tie the later file does, and files are read
     // in name order.
-    const order = current ? Date.parse(next.at) - Date.parse(current.at) : 1;
-    if (order > 0 || (order === 0 && next.file >= current!.file)) this.resolved.set(key, next);
+    const [latest, earlier] = !current || compareOrder(next, current) >= 0 ? [next, current] : [current, next];
+    this.resolved.set(key, this.merge ? this.merge(latest, earlier) : latest);
   }
 
   /** The winning entry of a key: a pending answer wins only when it is not older than the stored one. */
@@ -114,16 +133,24 @@ export class Ledger<V> {
     return stored ? { key, at: stored.at, value: stored.value } : null;
   }
 
+  storedOrder(key: string): LedgerOrder | undefined {
+    const row = this.resolved.get(key);
+    return row && { at: row.at, file: row.file };
+  }
+
   get(key: string): V | null { return this.winner(key)?.value ?? null; }
   has(key: string): boolean { return this.pending.has(key) || this.resolved.has(key); }
   get size(): number { return new Set([...this.resolved.keys(), ...this.pending.keys()]).size; }
   get pendingCount(): number { return this.pending.size; }
+  get changedDuringLoad(): boolean {
+    return this.missingDuringLoad.some(file => !lstatSync(file, { throwIfNoEntry: false }));
+  }
   keys(): string[] { return [...new Set([...this.resolved.keys(), ...this.pending.keys()])].sort(); }
   entries(): Array<LedgerEntry<V>> { return this.keys().map((key) => this.winner(key)!); }
 
   /** Record an answer; it reaches disk on `flush`. */
   put(key: string, value: V, at: string = new Date().toISOString()): void {
-    if (!KEY.test(key) || !isTime(at)) throw new Error(`invalid ledger entry ${key.slice(0, 40)}`);
+    if (!KEY.test(key) || !isLedgerTime(at)) throw new Error(`invalid ledger entry ${key.slice(0, 40)}`);
     // Two answers of one key before a flush: keep the newer; on equal times, the last written.
     const current = this.pending.get(key);
     if (!current || Date.parse(at) >= Date.parse(current.at)) this.pending.set(key, { key, at, value });
@@ -172,9 +199,22 @@ export class Ledger<V> {
     const all = this.entries();
     const kept = all.filter((e) => !keep || keep.has(e.key));
     const removed = [...this.sources];
-    if (!removed.length && !this.pending.size) return { kept: 0, dropped: 0, removed: [], path: null };
-    const path = kept.length ? this.write(kept, { model, compacted: true }) : null;
-    for (const file of removed) rmSync(file, { force: true });
+    if (!removed.length && !this.pending.size && !this.missingDuringLoad.length) return { kept: 0, dropped: 0, removed: [], path: null };
+    mkdirSync(this.dir, { recursive: true });
+    const lock = join(this.dir, ".jev-lint-compact.lock");
+    try { mkdirSync(lock); }
+    catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+      throw new Error(`ledger compaction in progress (${lock}); retry after it finishes`);
+    }
+    let path: string | null;
+    try {
+      if (this.changedDuringLoad || removed.some(file => !statSync(file, { throwIfNoEntry: false })?.isFile())) {
+        throw new Error("ledger changed during or after loading; reload and retry compaction");
+      }
+      path = kept.length ? this.write(kept, { model, compacted: true }) : null;
+      for (const file of removed) rmSync(file);
+    } finally { rmdirSync(lock); }
     this.sources.length = 0; this.resolved.clear(); this.pending.clear();
     const name = path ? path.slice(this.dir.length + 1) : "";
     if (path) { this.sources.push(path); for (const e of kept) this.accept(e.key, { at: e.at, value: e.value, file: name }); }

@@ -76,13 +76,31 @@ is disabled. `beforeSend` runs on every actual transport attempt, and one shared
 client accounts for all rounds. Workflow `usage` sums every round; the final
 relation report's usage describes its own scan only.
 
-The result retains the final input/report, every round's exact input/report,
-added context, stop reason and retrieval omissions. `parseRelationWorkflow`
-reconstructs discovery and retrieval against the expected original input and
-options, validates every report and rejects changed histories, totals and stop
-reasons. Replay uses the installed retrieval implementation; a historical
-retrieval algorithm may need its original producer revision. Structural replay
-does not authenticate an artifact's writer or validate a model's semantics.
+A Google Cloud credential refusal ends the workflow at the current round.
+The workflow uses `jev-lint-relation-workflow-2` with `credentialRefused: true`
+and `stopReason: "request-failed"`. Other workflows use `jev-lint-relation-workflow-1`.
+The current reader replays both versions. Each round's `jev-lint-relations-1`
+report remains independently readable with the original report API.
+Before rolling back, keep a copy of the producing version of `jev-lint`
+to replay the complete recorded history of a version 2 workflow.
+
+`parseRelationWorkflow` checks each recorded input and report, rebuilds
+discovery and context retrieval, and compares the totals, omissions and
+stop reason with the saved workflow. The workflow retains each round's
+input and report, the added context, and the final input and report.
+Replay uses the installed retrieval implementation. Older histories may
+need their original producer revision.
+
+For version 2, coverage verification depends on trusting the producer's
+`credentialRefused` declaration. Replay checks that the last selected
+comparison in the final round has a `request-failed` error. An ordinary
+request failure can produce the same round report, even when an earlier
+comparison needs more context and another round could supply it. The
+report alone cannot establish why retrieval stopped. Verify the producer
+and the refusal against trusted execution logs if that distinction matters.
+A workflow interrupted by a credential refusal remains partial or failed.
+Structural replay does not authenticate an artifact's writer or validate
+a model's semantics.
 
 All results keep `qualityVerdict: "UNREVIEWED"`. A complete declared comparison
 set is not a quality PASS. monet's Node runner accepts `discovery` and `context`,

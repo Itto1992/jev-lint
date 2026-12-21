@@ -19,12 +19,101 @@ npx -y jev-lint init --pre-commit
 npx -y jev-lint init --pre-push
 ```
 
-Each writes **two files**: the hook itself, into the repository at
-`.jev-lint/hooks/<name>`, tracked and reviewable like any other file; and a
-four-line shim at `<git hooks dir>/<name>` that finds it and runs it. The
-shim is the only thing `init` ever writes outside the repository, and it
-holds no policy of its own -- delete `.jev-lint/hooks/pre-commit` and the
-shim exits 0 and says nothing, rather than failing every commit.
+For [Google Cloud](reference.md#google-cloud), install either hook with
+`--cloud-hook` to use the project-local CLI and the selected Cloud model.
+Default hooks skip Cloud models and unset `JEV_LINT_GOOGLE_CLOUD_PROJECT`
+before starting `npx`. To refresh an existing hook, review any local edits
+and repeat the corresponding `init` command with `--force`.
+
+Each command installs a tracked hook at `.jev-lint/hooks/<name>` and
+creates a missing shim at `<git hooks dir>/<name>`.
+Run `init` with `--cloud-hook` for each
+hook in each worktree that should use Cloud. Keep a package manager lockfile
+at the root of the checkout (`package-lock.json`, `npm-shrinkwrap.json`,
+`pnpm-lock.yaml`, `yarn.lock`, `bun.lock` or `bun.lockb`). Install and verify
+the pinned dependencies first. The installer records the approved script
+and a fingerprint of the local CLI at
+`git rev-parse --git-path jev-lint-cloud-<name>`.
+The shim runs the approved local copy with Cloud access only while the
+tracked hook matches it byte for byte. A generated Cloud hook skips review
+if the approval is absent or the script has changed, even when an API key
+is available. This keeps the diff with the selected provider. Check local
+edits before regenerating and approving the script with
+`init --pre-commit --cloud-hook --force` or its `--pre-push` equivalent.
+An ordinary hook in its place runs in API key mode.
+
+Before each Cloud command the hook checks the executable and its resolved
+path, the installed `jev-lint` manifest, `dist` and `rules` files, the resolved
+`yaml` and `@ast-grep/cli` packages, and the root lockfiles. When install
+scripts are disabled, the hook also checks the platform-specific ast-grep
+binary and the files used to resolve it. On Linux, approval of this
+JavaScript launcher requires a Node runtime that reports glibc. A change
+to the approved files stops Git with exit code 2. With a project set,
+verification comes before the CLI can skip a non-Cloud model. Unset
+`JEV_LINT_GOOGLE_CLOUD_PROJECT` to skip both checks.
+Stop hooks before replacing dependencies. After verifying an update,
+repeat `init` with `--cloud-hook --force` for each approved hook.
+
+Approval records the files present at installation time. You are responsible
+for verifying dependency integrity and trusting the checkout, Node runtime
+and external tools, including `JEV_LINT_AST_GREP` and programs on `PATH`.
+
+Repositories sharing a hooks directory and linked worktrees keep separate
+permissions. To remove approval for future runs of one hook, run the
+corresponding command in that worktree.
+
+```sh
+./node_modules/.bin/jev-lint init --pre-commit --revoke-cloud-hook
+./node_modules/.bin/jev-lint init --pre-push --revoke-cloud-hook
+```
+
+This only needs write access to Git metadata. It leaves the tracked
+hook and launcher in place, even during a review. A review that has
+already started can finish. To switch to API key review, wait for
+active reviews to finish, then reinstall with `--force`. A successful
+ordinary reinstall also removes the hook's Cloud approval.
+
+The shim and the commands for custom hook managers register each run
+in Git metadata as `jev-lint-cloud-<name>.run.<pid>` and remove that
+directory on exit. An approved Cloud hook skips the first push before
+registration when the branch has no upstream. It also skips the review
+when no project is set. Cloud reviews require registration in Git metadata.
+
+If Git metadata is read-only or registration fails, API key reviews use
+an empty `.jev-lint/hooks/<name>.run.<pid>` directory. Both kinds of
+registration prevent hook replacement and Cloud activation while the
+review is active. Use `--revoke-cloud-hook` to remove approval separately.
+
+When neither location is writable, the launcher runs a private temporary
+copy of the ordinary hook. Its `$0` points at that copy. If the original
+script or its Cloud permission changes during an otherwise successful
+run, Git receives exit code 2. Retry with the updated hook.
+
+Cloud permission changes hold a worktree-local Git lock. A competing
+install or a hook invoked while the lock is held exits with code 2.
+A failed reinstall attempts to restore the previous hook and permission.
+For a credential cutoff, revoke approval before attempting the reinstall.
+
+### Recover an interrupted update
+
+- If `init` reports an active run, wait for the review to finish. After
+  an interruption, check that the hook and its review processes have
+  stopped before removing the reported empty directory with `rmdir`.
+  To stop future Cloud reviews immediately, use `--revoke-cloud-hook`.
+  If revocation fails, stop invoking hooks until you verify the permission
+  is gone.
+- If an install lock remains, check that the installer has stopped. The
+  Git lock contains its process ID. A failed restore reports the backup
+  directory. After an interruption without a diagnostic, use the hook
+  name and that process ID to find
+  `.jev-lint/hooks/.<name>.init-<pid>-*/previous`. The previous Cloud
+  permission, when saved, is in
+  `.jev-lint-cloud-<name>.init-<pid>-*/previous` beside the Git lock.
+  Inspect the backups and copy local edits outside the working tree
+  before removing the lock and repeating `init` with the intended flags.
+  Use `--force` only when the tracked body can be replaced.
+
+### Installing in another checkout
 
 Both paths are asked of git (`git rev-parse --git-path hooks`, `git
 rev-parse --show-toplevel`) rather than assumed to be `.git/hooks` and the
@@ -34,20 +123,38 @@ current directory, so a worktree's hooks land in the main repository and
 The **hook** -- `.jev-lint/hooks/<name>` -- is never overwritten without
 `--force`; it is the file someone may have hand-edited.
 
-The **shim** is a separate question, and `--force` does not reach it. `init`
-writes it whenever it is missing, which is the case this solves: a fresh
-clone has the tracked hook and none of git's own hooks, because git does not
-clone those. If a shim is already there and is not this tool's -- it is
-probably husky's or a task runner's -- it is left alone and the one line to
-add to it is printed, **with or without `--force`**. Git's hooks directory
-is shared, `--force` is about the body, and someone refreshing their own
-hand-edited body has not agreed to lose another tool's. Replacing it is a
-deletion you do yourself:
+In a fresh clone, `init` checks the tracked hook before installing the
+missing **shim**. A hook that uses `--cloud-hook` requires the same flag at
+install time. With that flag, `init` expects an executable copy of the
+generated Cloud hook. A mismatch stops installation with exit 2. Use
+`chmod +x` to restore execute permission or review local edits before
+using `--force` to regenerate the hook in the requested mode.
 
-```
-.git/hooks/pre-commit already exists and was left alone; add this line to it:
-  "$(git rev-parse --show-toplevel)"/.jev-lint/hooks/pre-commit
-```
+If the ordinary hook body is missing and this worktree has no Cloud
+permission, rerun `init` to restore it. With an existing shim, restoring
+the body or refreshing it with `--force` only needs write access to the
+working tree. When Git metadata is read-only, an empty directory at
+`.jev-lint/hooks/.<name>.lock` prevents concurrent Cloud installation.
+After an interrupted repair, verify that the installer has stopped
+before removing that directory with `rmdir` and retrying.
+
+`--force` regenerates the tracked hook. The installer only creates a shim
+at an unused path. If an older jev-lint shim is present, `--force` and
+Cloud installation stop with code 2. To migrate the shim, first stop
+hooks and their review processes in every checkout that shares it.
+Inspect the shim at the path reported by `init` and move it aside. Run
+`init` again with the intended flags before resuming Git operations.
+Repeat the Cloud installation in each checkout that needs it.
+
+For a hook managed by another tool, add the full line printed by `init`
+to the shell hook. Stop earlier reviews and replace any older line for
+the same hook. The line runs the review in a subshell and propagates
+failures to Git even if the hook has more commands afterwards. A clean
+or skipped review lets those commands continue. The same line works
+across checkouts. It runs the locally approved Cloud script when the
+tracked body matches. Otherwise it clears Cloud settings and runs the
+tracked hook in API key mode. A restored ordinary hook still reviews
+the change, and a generated Cloud hook skips review.
 
 Committing `.jev-lint/hooks/` means every clone gets the hook back the
 moment someone there runs `jev-lint init --pre-commit` again -- no shared
@@ -140,8 +247,10 @@ is never judged; the second one judges everything on it.
 
 Both hooks exit 0 and say why, rather than failing, when:
 
-- **there is no API key in the environment.** `TYPESAFE_API_KEY` or
-  `TYPESAFEAI_API_KEY`. A contributor without a key can still commit.
+- **The default hooks have no API key.** They check `TYPESAFE_API_KEY`,
+  `TYPESAFEAI_API_KEY`, `OPENROUTER_API_KEY` and `GEMINI_API_KEY`.
+- **Cloud hooks have no project** in `JEV_LINT_GOOGLE_CLOUD_PROJECT` or the
+  selected model uses a different provider.
 - **a request fails outright** -- offline, an expired key, a rate-limit
   storm, the service down. See below.
 - **(pre-push only) the branch has no upstream yet.**
@@ -155,9 +264,9 @@ running `init`, is a hook the team removes.
 
 ## When it blocks
 
-Only `--fail-on error`, and **no shipped rule ships at `severity: error`**.
-So out of the box, nothing blocks: you get the findings printed and the
-commit goes through.
+The hooks stop on configuration errors (exit 2). Cloud hooks also require
+the approved local CLI when a project is set. For findings, the hooks use
+`--fail-on error`. All shipped rules start below that severity.
 
 To make a rule blocking, give it `error` in `.jev-lint.yaml` — after it has
 earned it on your own code, not before:
@@ -218,48 +327,66 @@ if [ "$status" -ne 0 ] && [ "$status" -ne 3 ]; then
 fi
 ```
 
+If Google Cloud rejects the credential during staged code review, the
+installed Cloud pre-commit hook checks the staged change using cached
+verdicts only. A missing whole-change score counts as a missing verdict.
+The hook checks individual instructions only when the whole-change score
+reaches the rule's cutoff. For a blocking rule, one instruction at or above
+that cutoff stops the commit even if other answers are missing. If the
+instruction check is incomplete and no violation is confirmed, the change
+appears as an advisory. Restore access and rerun to finish the check.
+Other request failures let the second check use live requests.
+
 The output still says `N without a verdict`, and that line is never noise:
 it is how you know the run had nothing to say rather than nothing to
 report.
 
 ## Hooks you already have
 
-If the repository uses husky, lefthook, pre-commit, pkfire or a Makefile,
-do not run `jev-lint init --pre-commit` / `--pre-push` -- those write into
-git's own hooks directory, which your hook manager already owns. Add the
-command instead, pointing it at the same two checks:
+For husky, lefthook or another hook manager, install jev-lint locally
+and run the CLI directly. Set `JEV_LINT_API_KEY_HOOK=1` in the hook to
+use API keys and skip Cloud models for `check`, `run`, `review` and `commits`,
+including file rules. For Cloud review, omit that variable and add
+`--cloud-hook` to each command. This flag applies to `review`, `commits`
+and `run` with a commit or change rule, for example
+`jev-lint run git/diff-follows-instructions --staged --cloud-hook`.
+
+Git sets `GIT_PREFIX` for both hooks and shell aliases. If `run`, `check`,
+`review` or `commits` could be either and the selected Cloud model is
+implicit, jev-lint exits 3 before sending. For a manual Git alias, pass
+`--model google-cloud:gemini-decision-2` explicitly.
 
 ```yaml
 # lefthook.yml
 pre-commit:
   commands:
     jev-lint:
-      run: npx -y jev-lint review --staged --fail-on error && npx -y jev-lint commits --staged --fail-on error
+      run: |
+        export JEV_LINT_API_KEY_HOOK=1
+        ./node_modules/.bin/jev-lint review --staged --fail-on error &&
+        ./node_modules/.bin/jev-lint commits --staged --fail-on error
 pre-push:
   commands:
     jev-lint:
-      run: npx -y jev-lint commits '@{upstream}..HEAD' --fail-on error
+      run: JEV_LINT_API_KEY_HOOK=1 ./node_modules/.bin/jev-lint commits '@{upstream}..HEAD' --fail-on error
 ```
 
 ```pkl
 // Taskfile.pkl
 hooks {
-  ["pre-commit"] { "npx -y jev-lint review --staged --fail-on error && npx -y jev-lint commits --staged --fail-on error" }
-  ["pre-push"] { "npx -y jev-lint commits '@{upstream}..HEAD' --fail-on error" }
+  ["pre-commit"] { "export JEV_LINT_API_KEY_HOOK=1 && ./node_modules/.bin/jev-lint review --staged --fail-on error && ./node_modules/.bin/jev-lint commits --staged --fail-on error" }
+  ["pre-push"] { "JEV_LINT_API_KEY_HOOK=1 ./node_modules/.bin/jev-lint commits '@{upstream}..HEAD' --fail-on error" }
 }
 ```
 
 ```json
 // package.json, with husky
-{ "scripts": { "lint:jev": "jev-lint review --staged --fail-on error" } }
+{ "scripts": { "lint:jev": "JEV_LINT_API_KEY_HOOK=1 jev-lint review --staged --fail-on error" } }
 ```
 
-`npx -y` fetches the published package. Inside a repository that depends on
-`jev-lint`, drop the `npx -y` and let the local install answer, so the hook
-and CI agree on a version. Written this way, exit 3 does block -- the
-exit-3 handling above is what `.jev-lint/hooks/` carries, not something
-`&&`-chained commands get for free; if that matters to your hook manager,
-check `$?` the same way the shipped body does.
+These examples propagate exit 3 to the hook manager. To allow a commit
+or push with missing verdicts, handle `$?` after each invocation as in
+the generated hook.
 
 ## Making it cheaper, or quieter
 

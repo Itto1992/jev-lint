@@ -1,5 +1,5 @@
 import { strict as assert } from "node:assert";
-import { Jev } from "../src/jev.ts";
+import { Jev, JevError, type AskClient } from "../src/jev.ts";
 import { screenRelationWorkflow, parseRelationWorkflow } from "../src/relation-workflow.ts";
 import { parseRelationReport } from "../src/relations.ts";
 import { relationDigest } from "../src/relation-contract.ts";
@@ -26,6 +26,58 @@ function clientOf(deny = false) {
   } });
   return { client, sends: () => sends };
 }
+
+await testAsync("relation-workflow: invalid Cloud routing fails before transmitting excerpts", async () => {
+  let sent = 0;
+  const clientOptions = { model: "google-cloud:gemini-decision-2", baseUrl: "https://proxy.example.org",
+    fetch: async () => { sent++; return Response.json({}); } };
+  await assert.rejects(screenRelationWorkflow(relationInputOf(), { clientOptions }), /endpoint/);
+  assert.equal(sent, 0);
+});
+
+await testAsync("relation-workflow: Cloud refusal keeps completed judgments in the last round and replay", async () => {
+  const input = fixture();
+  const relation = relationInputOf().relations[0];
+  relation.targets[0].quote = input.sources[1].content;
+  relation.targets[0].endLine = 2;
+  input.relations = [relation, { ...relation, id: "other" }];
+  for (const [cloud, refused] of [[true, true], [true, false], [false, true]]) {
+    const stopped = cloud && refused;
+    const source = clientOf();
+    let requests = 0;
+    const client: AskClient = {
+      model: cloud ? "google-cloud:gemini-decision-2@lint-project" : "fixture",
+      servedModel: null, get spent() { return source.client.spent; },
+      async askSplitting(...args) {
+        if (++requests === 2) throw new JevError("blocked", { kind: refused ? "auth" : "other", status: 403 });
+        return source.client.askSplitting(...args);
+      },
+    };
+    const workflow = await screenRelationWorkflow(input, { client });
+    assert.equal(workflow.status, stopped ? "partial" : "complete");
+    assert.equal(workflow.report.coverage.answered, stopped ? 1 : 2);
+    assert.equal(workflow.report.candidates[0].judgment?.choice, stopped ? "insufficient_context" : "supports");
+    assert.equal(workflow.rounds.length, stopped ? 1 : 2);
+    assert.equal(workflow.rounds[0].report.coverage.answered, 1);
+    assert.equal(requests, stopped ? 2 : 4);
+    assert.equal(workflow.stopReason, stopped ? "request-failed" : "answered");
+    assert.equal(workflow.report.schema, "jev-lint-relations-1");
+    assert.ok(workflow.rounds.every(r => !Object.hasOwn(r.report, "credentialRefused")));
+    assert.equal(workflow.schema, stopped ? "jev-lint-relation-workflow-2" : "jev-lint-relation-workflow-1");
+    assert.deepEqual(parseRelationReport(JSON.parse(JSON.stringify(workflow.report)), workflow.input), workflow.report);
+    assert.deepEqual(await parseRelationWorkflow(JSON.parse(JSON.stringify(workflow)), input), workflow);
+    if (stopped) {
+      assert.deepEqual(workflow.input, input);
+      const missingRefusal = JSON.parse(JSON.stringify(workflow));
+      delete missingRefusal.credentialRefused;
+      await assert.rejects(parseRelationWorkflow(missingRefusal, input), /workflow/);
+      await assert.rejects(parseRelationWorkflow({ ...workflow, schema: "jev-lint-relation-workflow-1" }, input), /workflow/);
+    } else {
+      const forged = { ...workflow, schema: "jev-lint-relation-workflow-2", credentialRefused: true, stopReason: "request-failed" };
+      await assert.rejects(parseRelationWorkflow(forged, input), /workflow/);
+    }
+  }
+});
 
 await testAsync("relation-workflow: discovery and bounded context retrieval yield a replayable final report", async () => {
   const input = fixture(), client = clientOf();

@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import { resolve, sep } from "node:path";
 import { run, type RunOptions } from "./run.ts";
 import { Jev, DEFAULT_MODEL } from "./jev.ts";
+import { createLibraryClient } from "./model.ts";
 import { buildScanResult, type ScanIdentity, type ScanResultV1 } from "./audit.ts";
 export { buildScanResult, parseScanResult, SCAN_SCHEMA, QUESTION_SCHEMA } from "./audit.ts";
 export { resolvePolicySource } from "./policy-source.ts";
@@ -28,7 +29,7 @@ export async function scan({ identity, namespace, endpointIdentity, maxCandidate
   if (options.cachePath && !modelRevision?.trim()) throw new Error("cached scans need an immutable modelRevision");
   const cachePath = options.cachePath ? resolve(options.cachePath) : null;
   if (cachePath && (cachePath === cwd || cachePath.startsWith(`${cwd}${sep}`))) throw new Error("scan cache must be outside the source snapshot");
-  const client = options.client ?? new Jev({ apiKey: options.apiKey, model: options.model, ...options.requestControls });
+  const client = options.client ?? createLibraryClient({ apiKey: options.apiKey, model: options.model, ...options.requestControls });
   const endpoint = endpointIdentity ?? (client instanceof Jev ? client.endpointIdentity : null);
   if (!namespace.trim() || !endpoint) throw new Error("scan needs a tenant namespace and an explicit endpoint identity for custom clients");
   const before = { ...client.spent };

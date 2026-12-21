@@ -1,11 +1,440 @@
 import { strict as assert } from "node:assert";
-import { mkdtempSync, writeFileSync, rmSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
+import fs, { mkdtempSync, writeFileSync, rmSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import { mock } from "node:test";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Cache, verdictKey, contextKey } from "../src/cache.ts";
+import { Cache, CACHE_SCHEMA, CLOUD_CACHE_SCHEMA, readCacheEntry, verdictKey, contextKey } from "../src/cache.ts";
+import { Ledger, LEDGER_SCHEMA } from "../src/ledger.ts";
 import type { Answer, StateArm } from "../src/types.ts";
-import { scoreRule, subjectOf, answer } from "./builders.ts";
-import { test } from "./harness.ts";
+import { scoreRule, subjectOf, answer, fakeClient } from "./builders.ts";
+import { test, testAsync } from "./harness.ts";
+
+function writeVersion(dir: string, file: string, at: string, value: number, generation: number, scores: (number | null)[], digest = "context"): void {
+  const entry = { value, kind: "noul", confidence: null, at, instructionGeneration: generation,
+    attribution: { digest, values: scores } };
+  const header = { schema: LEDGER_SCHEMA, namespace: CACHE_SCHEMA };
+  writeFileSync(join(dir, `${file}.jsonl`), [header, { key: "item", at, value: entry }].map(v => JSON.stringify(v)).join("\n") + "\n");
+}
+
+test("cache: instruction answers retain their own order across partial compactions", () => {
+  for (const [a, b, c] of ["abc", "acb", "bac", "bca", "cab", "cba"]) {
+    const dir = mkdtempSync(join(tmpdir(), "jev-order-"));
+    try {
+      const load = () => Ledger.load(dir, CACHE_SCHEMA, readCacheEntry);
+      const check = () => assert.deepEqual(Cache.load(dir).getAttribution("item", "context", 2), [0.1, 0.9]);
+      writeVersion(dir, a!, "2026-10-01T00:00:01Z", 0.9, 1, [0.9, null]);
+      writeVersion(dir, b!, "2026-10-01T00:00:03Z", 0.9, 1, [null, 0.9]);
+      const partial = load();
+      writeVersion(dir, c!, "2026-10-01T01:00:02+01:00", 0.9, 1, [0.1, null]);
+      check();
+      partial.compact();
+      check();
+      load().compact();
+      check();
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  }
+});
+
+test("cache: a resumed check preserves the age of the score and verdict it reused", () => {
+  const dir = mkdtempSync(join(tmpdir(), "jev-resume-"));
+  try {
+    writeVersion(dir, "a", "2020-01-01T00:00:01Z", 0.1, 1, [0.1, null]);
+    const delayed = Cache.load(dir);
+    writeVersion(dir, "b", "2020-01-01T00:00:02Z", 0.9, 1, [0.9, null]);
+    const partial = delayed.getAttribution("item", "context", 2)!;
+    delayed.setAttribution("item", "context", [partial[0]!, 0.2]);
+    assert.ok(delayed.save());
+    Ledger.load(dir, CACHE_SCHEMA, readCacheEntry).compact();
+    const cache = Cache.load(dir);
+    assert.equal(cache.get("item", "noul")?.value, 0.9);
+    assert.deepEqual(cache.getAttribution("item", "context", 2), [0.9, 0.2]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("cache: an older generation cannot advance a newer verdict's ordering metadata", () => {
+  const dir = mkdtempSync(join(tmpdir(), "jev-generation-"));
+  try {
+    writeVersion(dir, "a", "2026-10-01T00:00:02Z", 0.1, 1, [0.1]);
+    writeVersion(dir, "b", "2026-10-01T00:00:04Z", 0.1, 0, [0.1]);
+    const snapshot = Ledger.load(dir, CACHE_SCHEMA, readCacheEntry);
+    assert.equal(snapshot.entries()[0]!.at, "2026-10-01T00:00:02Z");
+    snapshot.compact();
+    writeVersion(dir, "c", "2026-10-01T00:00:03Z", 0.9, 1, [0.9]);
+    const cache = Cache.load(dir);
+    assert.equal(cache.get("item", "noul")?.value, 0.9);
+    assert.deepEqual(cache.getAttribution("item", "context", 1), [0.9]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("cache: adding instruction scores after save keeps the original verdict time", () => {
+  const dir = mkdtempSync(join(tmpdir(), "jev-original-"));
+  try {
+    const cache = Cache.load(dir);
+    const load = () => Ledger.load(dir, CACHE_SCHEMA, readCacheEntry);
+    cache.set("item", { value: 0.1, kind: "noul", confidence: null });
+    assert.ok(cache.save());
+    const at = load().entries()[0]!.at;
+    cache.setAttribution("item", "context", [0.9, null]);
+    assert.ok(cache.save());
+    load().compact();
+    assert.equal(load().entries()[0]!.at, at);
+    assert.deepEqual(Cache.load(dir).getAttribution("item", "context", 2), [0.9, null]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("cache: adding scores to a loaded verdict cannot displace a newer verdict", () => {
+  const dir = mkdtempSync(join(tmpdir(), "jev-original-"));
+  try {
+    const load = () => Ledger.load(dir, CACHE_SCHEMA, readCacheEntry);
+    const ledger = load();
+    const at = "2020-01-01T00:00:01Z";
+    ledger.put("item", { value: 0.1, kind: "noul", confidence: null, at }, at);
+    ledger.flush();
+    const older = Cache.load(dir);
+    writeVersion(dir, "new", "2020-01-01T00:00:02Z", 0.9, 0, [null, 0.8]);
+    older.setAttribution("item", "context", [0.9, null]);
+    assert.ok(older.save());
+    load().compact();
+    const cache = Cache.load(dir);
+    assert.equal(cache.get("item", "noul")?.value, 0.9);
+    assert.deepEqual(cache.getAttribution("item", "context", 2), [0.9, 0.8]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+await testAsync("cache: a fresh checkout continues Cloud refreshes after the last stored verdict", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "jev-resume-checkout-"));
+  try {
+    writeVersion(dir, "stored", "2099-10-01T00:00:01Z", 0.9, 15, [0.9]);
+    const check = Cache.load(dir);
+    const refresh = await check.startInstructionRefresh();
+    check.set("item", { value: 0.1, kind: "noul", confidence: null }, refresh);
+    assert.ok(check.save());
+    Ledger.load(dir, CACHE_SCHEMA, readCacheEntry).compact();
+    const cache = Cache.load(dir);
+    assert.equal(cache.get("item", "noul")?.value, 0.1);
+    assert.equal(cache.getAttribution("item", "context", 1), null);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+await testAsync("cache: an interrupted first refresh recovers without losing a later reservation", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "jev-interrupted-refresh-"));
+  try {
+    writeVersion(dir, "stored", "2099-10-01T00:00:01Z", 0.9, 15, [0.9]);
+    mkdirSync(join(dir, ".jev-lint-refresh"));
+    const first = Cache.load(dir), second = Cache.load(dir);
+    const delayed = await first.startInstructionRefresh();
+    const fresh = await second.startInstructionRefresh();
+    second.set("item", { value: 0.1, kind: "noul", confidence: null }, fresh);
+    assert.ok(second.save());
+    first.set("item", { value: 0.8, kind: "noul", confidence: null }, delayed);
+    assert.ok(first.save());
+    Ledger.load(dir, CACHE_SCHEMA, readCacheEntry).compact();
+    const recovered = Cache.load(dir);
+    assert.equal(recovered.get("item", "noul")?.value, 0.1);
+    assert.equal(recovered.getAttribution("item", "context", 1), null);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("cache: an ordinary retry cannot displace a reserved Cloud verdict in either save order", () => {
+  for (const forcedFirst of [true, false]) {
+    const dir = mkdtempSync(join(tmpdir(), "jev-forced-first-"));
+    try {
+      const save = (forced: boolean) => {
+        const cache = Cache.load(dir);
+        const value = forced ? 0.9 : 0.1;
+        const origin = forced ? { instructionGeneration: 1, instructionRefresh: "reserved" } : { instructionGeneration: 0 };
+        cache.set("item", { value, confidence: null, kind: "noul" }, origin);
+        cache.setAttribution("item", "context", [value]);
+        assert.ok(cache.save());
+        return cache;
+      };
+      const check = (cache: Cache) => {
+        assert.equal(cache.get("item", "noul")?.value, 0.9);
+        assert.deepEqual(cache.getAttribution("item", "context", 1), [0.9]);
+      };
+      save(forcedFirst);
+      check(save(!forcedFirst));
+      check(Cache.load(dir));
+      Ledger.load(dir, CACHE_SCHEMA, readCacheEntry).compact();
+      check(Cache.load(dir));
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  }
+});
+
+test("cache: loading a later snapshot cannot promote an earlier Cloud refresh", () => {
+  const dir = mkdtempSync(join(tmpdir(), "jev-reservation-"));
+  try {
+    const delayed = { instructionGeneration: 1, instructionRefresh: "first" };
+    const newest = { instructionGeneration: 2, instructionRefresh: "second" };
+    const store = (value: number, refresh: typeof delayed) => {
+      const cache = Cache.load(dir);
+      cache.set("item", { value, kind: "noul", confidence: null }, refresh);
+      cache.setAttribution("item", "context", [value]);
+      assert.ok(cache.save());
+    };
+    store(0.9, newest);
+    store(0.1, delayed);
+    Ledger.load(dir, CACHE_SCHEMA, readCacheEntry).compact();
+    const cache = Cache.load(dir);
+    assert.equal(cache.get("item", "noul")?.value, 0.9);
+    assert.deepEqual(cache.getAttribution("item", "context", 1), [0.9]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("cache: instruction evidence survives interleaved question sets and compactions", () => {
+  for (const [a, b, c] of ["abc", "acb", "bac", "bca", "cab", "cba"]) {
+    const dir = mkdtempSync(join(tmpdir(), "jev-questions-"));
+    try {
+      const load = () => Ledger.load(dir, CACHE_SCHEMA, readCacheEntry);
+      writeVersion(dir, a!, "2026-10-01T00:00:01Z", 0.5, 0, [0.5], "first");
+      writeVersion(dir, b!, "2026-10-01T00:00:02Z", 0.5, 0, [0.1], "second");
+      const partial = load();
+      writeVersion(dir, c!, "2026-10-01T00:00:03Z", 0.5, 0, [null], "first");
+      const check = () => {
+        const cache = Cache.load(dir);
+        assert.deepEqual(cache.getAttribution("item", "first", 1), [0.5]);
+        assert.deepEqual(cache.getAttribution("item", "second", 1), [0.1]);
+        assert.equal(cache.getAttribution("item", "third", 1), null);
+      };
+      check();
+      partial.compact();
+      check();
+      load().compact();
+      check();
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  }
+});
+
+test("cache: resuming a question set preserves the other answers for that verdict", () => {
+  const dir = mkdtempSync(join(tmpdir(), "jev-resume-questions-"));
+  try {
+    const load = () => Ledger.load(dir, CACHE_SCHEMA, readCacheEntry);
+    writeVersion(dir, "a", "2020-01-01T00:00:01Z", 0.9, 0, [0.8, null], "second");
+    writeVersion(dir, "b", "2020-01-01T00:00:02Z", 0.9, 0, [0.1, 0.1], "first");
+    writeVersion(dir, "c", "2020-01-01T00:00:03Z", 0.9, 0, [0.6], "second");
+    load().compact();
+    const cache = Cache.load(dir);
+    const partial = cache.getAttribution("item", "second", 2)!;
+    cache.setAttribution("item", "second", [partial[0]!, 0.7]);
+    cache.setAttribution("item", "third", [0.3]);
+    assert.ok(cache.save());
+    writeVersion(dir, "d", "2020-01-01T00:00:04Z", 0.9, 0, [0.3, null], "second");
+    load().compact();
+    const updated = Cache.load(dir);
+    assert.deepEqual(updated.getAttribution("item", "first", 2), [0.1, 0.1]);
+    assert.deepEqual(updated.getAttribution("item", "second", 1), [0.6]);
+    assert.deepEqual(updated.getAttribution("item", "second", 2), [0.3, 0.7]);
+    assert.deepEqual(updated.getAttribution("item", "third", 1), [0.3]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("cache: competing verdicts use only evidence for the active instruction questions", () => {
+  const dir = mkdtempSync(join(tmpdir(), "jev-select-"));
+  try {
+    writeVersion(dir, "a", "2020-01-01T00:00:01Z", 0.95, 0, [0.95], "older");
+    writeVersion(dir, "b", "2020-01-01T00:00:02Z", 0.95, 0, [null], "current");
+    writeVersion(dir, "c", "2020-01-01T00:00:03Z", 0.7, 0, [0.7], "current");
+    const check = (cutoff: number) => () => ({ digest: "current", count: 1, cutoff });
+    const cache = Cache.load(dir);
+    const confirmed = cache.get("item", "noul", check(0.6));
+    assert.equal(confirmed?.value, 0.7);
+    const pending = cache.get("item", "noul", check(0.8));
+    assert.equal(pending?.value, 0.95);
+    assert.deepEqual(cache.getAttribution("item", "current", 1, pending!.value), [null]);
+    cache.setAttribution("item", "current", [0.1], pending!.value);
+    assert.ok(cache.save());
+    Ledger.load(dir, CACHE_SCHEMA, readCacheEntry).compact();
+    const updated = Cache.load(dir);
+    assert.equal(updated.get("item", "noul", check(0.8))?.value, 0.7);
+    assert.deepEqual(updated.getAttribution("item", "current", 1, 0.95), [0.1]);
+    assert.deepEqual(updated.getAttribution("item", "older", 1, 0.95), [0.95]);
+    assert.deepEqual(updated.getAttribution("item", "current", 1, 0.7), [0.7]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("cache: updates for competing scores in one save remain attached to each verdict", () => {
+  const dir = mkdtempSync(join(tmpdir(), "jev-scores-"));
+  try {
+    writeVersion(dir, "a", "2020-01-01T00:00:01Z", 0.95, 0, [0.1, null]);
+    writeVersion(dir, "b", "2020-01-01T00:00:02Z", 0.7, 0, [null, 0.2]);
+    const cache = Cache.load(dir);
+    cache.setAttribution("item", "context", [0.1, 0.9], 0.95);
+    cache.setAttribution("item", "context", [0.6, 0.2], 0.7);
+    assert.ok(cache.save());
+    Ledger.load(dir, CACHE_SCHEMA, readCacheEntry).compact();
+    const updated = Cache.load(dir);
+    assert.deepEqual(updated.getAttribution("item", "context", 2, 0.95), [0.1, 0.9]);
+    assert.deepEqual(updated.getAttribution("item", "context", 2, 0.7), [0.6, 0.2]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("cache: compaction keeps overlapping evidence for each distinct cold verdict", () => {
+  for (const [a, b, c] of ["abc", "acb", "bac", "bca", "cab", "cba"]) {
+    const dir = mkdtempSync(join(tmpdir(), "jev-cold-"));
+    try {
+      const load = () => Ledger.load(dir, CACHE_SCHEMA, readCacheEntry);
+      writeVersion(dir, a!, "2026-10-01T00:00:01Z", 0.9, 0, [0.9, null]);
+      writeVersion(dir, b!, "2026-10-01T00:00:02Z", 0.8, 0, [0.1, 0.8]);
+      const partial = load();
+      writeVersion(dir, c!, "2026-10-01T00:00:03Z", 0.9, 0, [0.1, 0.1]);
+      const check = () => {
+        const cache = Cache.load(dir);
+        assert.equal(cache.get("item", "noul")?.value, 0.8);
+        assert.deepEqual(cache.getAttribution("item", "context", 2), [0.1, 0.8]);
+      };
+      check();
+      partial.compact();
+      check();
+      load().compact();
+      check();
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  }
+});
+
+test("cache: malformed ordering metadata cannot invalidate the verdict during compaction", () => {
+  const dir = mkdtempSync(join(tmpdir(), "jev-order-invalid-"));
+  try {
+    const ledger = Ledger.load(dir, CACHE_SCHEMA, readCacheEntry);
+    ledger.put("item", { value: 0.9, confidence: null, kind: "noul", instructionGeneration: 0,
+      verdictOrder: { at: "1", file: "x" }, attribution: { digest: "context", values: [0.9] } });
+    ledger.flush();
+    ledger.compact();
+    const cache = Cache.load(dir);
+    assert.equal(cache.get("item", "noul")?.value, 0.9);
+    assert.deepEqual(cache.getAttribution("item", "context", 1), [0.9]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("cache: a tie between concurrent instruction answers survives compaction", () => {
+  const dir = mkdtempSync(join(tmpdir(), "jev-tie-"));
+  try {
+    const at = "2026-10-01T00:00:01Z";
+    writeVersion(dir, "01", at, 0.1, 1, [0.1]);
+    const partial = Ledger.load(dir, CACHE_SCHEMA, readCacheEntry);
+    writeVersion(dir, "02", at, 0.9, 1, [0.9]);
+    const check = () => {
+      const cache = Cache.load(dir);
+      assert.equal(cache.get("item", "noul")?.value, 0.9);
+      assert.deepEqual(cache.getAttribution("item", "context", 1), [0.9]);
+    };
+    check();
+    partial.compact();
+    check();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("cache: overlapping instruction checks keep each completed answer across compaction", () => {
+  const dir = mkdtempSync(join(tmpdir(), "jev-overlap-"));
+  try {
+    const initial = Cache.load(dir);
+    const verdict = { value: 0.95, confidence: null, kind: "noul" as const };
+    initial.set("same", verdict);
+    assert.ok(initial.save());
+    const first = Cache.load(dir), second = Cache.load(dir);
+    first.setAttribution("same", "context", [0.9, null, null]);
+    second.setAttribution("same", "context", [null, 0.1, null]);
+    assert.ok(first.save());
+    assert.ok(second.save());
+    const joined = () => Cache.load(dir).getAttribution("same", "context", 3);
+    assert.deepEqual(joined(), [0.9, 0.1, null]);
+    Ledger.load(dir, CACHE_SCHEMA, readCacheEntry).compact();
+    assert.deepEqual(joined(), [0.9, 0.1, null]);
+    const delayed = Cache.load(dir);
+    const refreshed = Cache.load(dir);
+    refreshed.set("same", verdict);
+    refreshed.setAttribution("same", "context", [null, 0.2, null]);
+    assert.ok(refreshed.save());
+    assert.deepEqual(joined(), [null, 0.2, null]);
+    delayed.setAttribution("same", "context", [0.9, 0.1, 0.6]);
+    assert.ok(delayed.save());
+    assert.deepEqual(joined(), [null, 0.2, null]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("cache: a reader keeps instruction checks when compaction replaces the listed files", () => {
+  const dir = mkdtempSync(join(tmpdir(), "jev-compact-"));
+  try {
+    const cache = Cache.load(dir);
+    cache.set("same", { value: 0.9, confidence: null, kind: "noul" });
+    cache.setAttribution("same", "context", [0.9, null]);
+    assert.ok(cache.save());
+    const ledger = Ledger.load(dir, CACHE_SCHEMA, readCacheEntry);
+    const list = fs.readdirSync;
+    let compact = true;
+    const overlapping = mock.method(fs, "readdirSync", (path: string) => {
+      const names = list(path);
+      if (path === dir && compact) { compact = false; ledger.compact(); }
+      return names;
+    });
+    try {
+      syncBuiltinESMExports();
+      const snapshot = Cache.load(dir);
+      assert.deepEqual(snapshot.getAttribution("same", "context", 2), [0.9, null]);
+      assert.equal(snapshot.loadError, null);
+    } finally { overlapping.mock.restore(); syncBuiltinESMExports(); }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+await testAsync("cache: repeated Cloud compaction prevents judging or saving from a partial ledger", async () => {
+  const { run } = await import("../src/run.ts");
+  const dir = mkdtempSync(join(tmpdir(), "jev-unstable-"));
+  try {
+    const client = fakeClient(() => 0.1);
+    client.model = "google-cloud:gemini-decision-2@lint-project";
+    const path = join(dir, "cache");
+    const initial = Cache.load(path, client.model);
+    initial.set("stored", { value: 0.9, confidence: null, kind: "noul" });
+    assert.ok(initial.save());
+    const ledger = Ledger.load(path, CLOUD_CACHE_SCHEMA, readCacheEntry);
+    writeFileSync(join(dir, "a.ts"), "export function f() { return 1; }\n");
+    const list = fs.readdirSync;
+    let remaining = 10;
+    const overlapping = mock.method(fs, "readdirSync", (file: string, ...args: unknown[]) => {
+      const names = Reflect.apply(list, fs, [file, ...args]);
+      if (file === path && remaining-- > 0) ledger.compact();
+      return names;
+    });
+    try {
+      syncBuiltinESMExports();
+      const snapshot = Cache.load(path, client.model);
+      assert.match(snapshot.loadError ?? "", /retry/i);
+      snapshot.set("extra", { value: 0.2, confidence: null, kind: "noul" });
+      assert.equal(snapshot.save(), false);
+      const rules = [scoreRule({ rule: { kind: "function_declaration" } })];
+      await assert.rejects(run({ rules, paths: ["a.ts"], cwd: dir, cachePath: path, client }), /retry/i);
+      assert.equal(client.spent.calls, 0);
+    } finally { overlapping.mock.restore(); syncBuiltinESMExports(); }
+    const recovered = Cache.load(path, client.model);
+    assert.equal(recovered.get("stored", "noul")?.value, 0.9);
+    assert.equal(recovered.get("extra", "noul"), null);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("cache: stale compaction cannot hide newer instruction evidence after a clock rollback", () => {
+  const dir = mkdtempSync(join(tmpdir(), "jev-stale-"));
+  try {
+    const load = () => Ledger.load(dir, CACHE_SCHEMA, readCacheEntry);
+    const initial = load();
+    const at = "2099-01-01T00:00:00.000Z";
+    initial.put("item", { value: 0.93, confidence: null, kind: "noul", at }, at);
+    initial.flush();
+    for (const values of [[0.9, null], [0.9, 0.1]]) {
+      const stale = load();
+      const cache = Cache.load(dir);
+      cache.setAttribution("item", "context", values);
+      assert.ok(cache.save());
+      stale.compact();
+      assert.deepEqual(Cache.load(dir).getAttribution("item", "context", 2), values);
+    }
+    const fresh = Cache.load(dir);
+    fresh.set("item", { value: 0.1, confidence: null, kind: "noul" });
+    assert.ok(fresh.save());
+    const updated = Cache.load(dir);
+    assert.equal(updated.get("item", "noul")?.value, 0.1);
+    assert.equal(updated.getAttribution("item", "context", 2), null);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
 
 test("cache: on an arm that shows context, identical text in different contexts is two questions", () => {
   // Found by two candidate rules at once: a `logger.info("cache hit")` in

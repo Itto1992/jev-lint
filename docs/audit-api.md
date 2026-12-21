@@ -60,9 +60,33 @@ const result = await scan({
 These variables and authorization functions are supplied by the integration.
 Credentials stay in the environment. The client has no PR-writing capability.
 `beforeSend` runs before **each transport attempt**, including retries and split
-requests, after pacing. A rejected authorization prevents sending. Cancellation
+requests, after pacing. If another dispatch adds a wait while authorization
+is pending, the client rechecks the same permit after that wait.
+A rejected authorization prevents sending. Cancellation
 interrupts pacing, authorization, transport, and retry waits. A custom `AskClient`
 must implement its own outbound controls and supply `endpointIdentity` to `scan`.
+
+Each `run` shares one request session across verdicts, instruction checks
+and explanations. Once a provider reports a credential refusal, pending
+sends and retries stop for the rest of that run. Answers already in flight
+are retained.
+
+For Google Cloud, a 403 stops pending requests for the current credential
+when the API reports `PERMISSION_DENIED` or `UNAUTHENTICATED`, or a Bearer
+challenge reports `invalid_token` or `insufficient_scope`. A Bearer refusal
+still applies if the body cannot be read. Without this evidence, a failed
+body read only fails that request, so a single blocked input cannot cancel
+checks on other files. A late 403 for a superseded ADC token leaves the
+replacement token available.
+
+For a Jev proxy selected with `baseUrl`, a single `run` or `scan` uses the
+same credential and endpoint for its requests. A 401, a 402, or a 403
+whose `WWW-Authenticate` Bearer challenge names `invalid_token` or
+`insufficient_scope` stops pending sends and retries across that run.
+A 403 without either Bearer error affects only its own request, so a
+content filter can reject one batch while independent checks continue.
+Start a new run after restoring access and use `force: true` to refresh
+cached verdicts.
 
 Budgets are client-wide. Request count, estimated input tokens and estimated cost
 are reserved synchronously before awaiting authorization, so concurrent requests
@@ -104,9 +128,17 @@ See [SECURITY.md](../SECURITY.md).
 
 `scan` uses the strict cache path in `run`. It hashes the complete planned state
 and question set, subject ID, question schema, tenant namespace, repository,
-endpoint, model identity and approved policy digest. A batch is reused only when
-every answer is usable. A partial cache hit re-asks the same full batch rather
-than silently changing its context.
+endpoint, model identity and approved policy digest.
+
+A single-pass scan skips a batch request when every answer is usable.
+A partial hit sends the same full batch.
+If the retry fails or omits an answer, the scan keeps usable cached answers
+for those subjects. Google Cloud change checks also keep the cached verdict
+and its instruction evidence when the retry succeeds. Use `force: true` to
+refresh the whole batch.
+
+With `retry` greater than 1, every pass samples the model and bypasses cache
+reads and writes. If every pass fails for a subject, its answer is missing.
 
 Persistent scans require an explicit immutable `modelRevision`; a moving model
 alias cannot identify a provider deployment. Cache files must be stored in a
